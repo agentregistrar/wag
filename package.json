@@ -1,0 +1,65 @@
+{
+  "name": "@agentregistrar/wag",
+  "version": "0.1.0",
+  "private": false,
+  "description": "Zero-dependency, pure WebCrypto TypeScript toolkit for Workload Authorization Grant (WAG) verification, discovery, JWKS caching, replay protection, and OAuth token exchanges.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/agentregistrar/wag.git"
+  },
+  "homepage": "https://github.com/agentregistrar/wag#readme",
+  "bugs": {
+    "url": "https://github.com/agentregistrar/wag/issues"
+  },
+  "keywords": [
+    "wag",
+    "workload-authorization-grant",
+    "oauth",
+    "mcp",
+    "agent-identity",
+    "workload-identity",
+    "jwt-bearer",
+    "token-exchange",
+    "rfc7523",
+    "rfc8693",
+    "rfc8414",
+    "rfc9728",
+    "webcrypto",
+    "cloudflare-workers",
+    "claude"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "packageManager": "pnpm@12.25.1",
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3",
+    "vitest": "^3.2.4"
+  },
+  "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "prepublishOnly": "pnpm typecheck && pnpm build"
+  }
+}
