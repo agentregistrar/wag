@@ -76,6 +76,16 @@ export interface ExchangeTokenForWagOptions extends SafeUrlOptions {
    * Defaults to `WAG_TOKEN_TYPE` (`"urn:ietf:params:oauth:token-type:wag"`).
    */
   requestedTokenType?: string;
+  /**
+   * Optional RFC 8693 `actor_token` (for example, an inbound WAG acting as the
+   * delegating actor in delegation composition).
+   */
+  actorToken?: string;
+  /**
+   * RFC 8693 `actor_token_type`. Defaults to `WAG_TOKEN_TYPE`
+   * (`"urn:ietf:params:oauth:token-type:wag"`) when `actorToken` is provided.
+   */
+  actorTokenType?: string;
   /** Optional `Authorization` header value if the token endpoint requires caller auth. */
   authorization?: string;
   /** Optional extra form parameters. */
@@ -121,8 +131,10 @@ function mapRemoteOAuthError(
       "invalid_grant",
       "invalid_request",
       "invalid_scope",
+      "insufficient_scope",
       "invalid_target",
       "invalid_token",
+      "unsupported_grant_type",
       "server_error",
       "temporarily_unavailable",
     ];
@@ -139,8 +151,10 @@ function mapRemoteOAuthError(
       matchedOAuth === "invalid_grant" ||
       matchedOAuth === "invalid_request" ||
       matchedOAuth === "invalid_scope" ||
+      matchedOAuth === "insufficient_scope" ||
       matchedOAuth === "invalid_target" ||
-      matchedOAuth === "invalid_token"
+      matchedOAuth === "invalid_token" ||
+      matchedOAuth === "unsupported_grant_type"
         ? matchedOAuth
         : "exchange_failed";
 
@@ -321,6 +335,17 @@ export async function exchangeTokenForWag(
   }
   if (options.resource) {
     params.set("resource", options.resource);
+  }
+  if (options.actorToken !== undefined) {
+    const actorToken = options.actorToken.trim();
+    if (actorToken.length === 0) {
+      throw new WagVerificationError(
+        "invalid_request",
+        "actorToken must be a non-empty string when provided",
+      );
+    }
+    params.set("actor_token", actorToken);
+    params.set("actor_token_type", options.actorTokenType ?? WAG_TOKEN_TYPE);
   }
   const scope = serializeScope(options.scope);
   if (scope) {

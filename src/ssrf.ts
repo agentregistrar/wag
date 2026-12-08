@@ -27,6 +27,10 @@ function stripBrackets(hostname: string): string {
 function parseIpv4Octets(host: string): [number, number, number, number] | null {
   const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (!match) return null;
+  for (let i = 1; i <= 4; i += 1) {
+    const seg = match[i];
+    if (seg.length > 1 && seg.startsWith("0")) return null;
+  }
   const a = Number(match[1]);
   const b = Number(match[2]);
   const c = Number(match[3]);
@@ -107,19 +111,24 @@ function parseIpv6Groups(raw: string): number[] | null {
   return [...leftNums, ...new Array<number>(missing).fill(0), ...rightNums];
 }
 
+function embeddedIpv4Octets(
+  hi: number,
+  lo: number,
+): [number, number, number, number] {
+  return [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+}
+
 function isPrivateOrReservedIpv6Groups(groups: number[]): boolean {
   const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
 
-  // :: (unspecified) and ::1 (loopback)
+  // ::/96 (unspecified ::, loopback ::1, and deprecated IPv4-compatible ::w.x.y.z)
   if (
     g0 === 0 &&
     g1 === 0 &&
     g2 === 0 &&
     g3 === 0 &&
     g4 === 0 &&
-    g5 === 0 &&
-    g6 === 0 &&
-    (g7 === 0 || g7 === 1)
+    g5 === 0
   ) {
     return true;
   }
@@ -133,31 +142,40 @@ function isPrivateOrReservedIpv6Groups(groups: number[]): boolean {
     g4 === 0 &&
     g5 === 0xffff
   ) {
-    const octets: [number, number, number, number] = [
-      (g6 >> 8) & 0xff,
-      g6 & 0xff,
-      (g7 >> 8) & 0xff,
-      g7 & 0xff,
-    ];
-    return isPrivateOrReservedIpv4Octets(octets);
+    return isPrivateOrReservedIpv4Octets(embeddedIpv4Octets(g6, g7));
+  }
+
+  // ::ffff:0:0:0/96 (SIIT IPv4-translated)
+  if (
+    g0 === 0 &&
+    g1 === 0 &&
+    g2 === 0 &&
+    g3 === 0 &&
+    g4 === 0xffff &&
+    g5 === 0
+  ) {
+    return isPrivateOrReservedIpv4Octets(embeddedIpv4Octets(g6, g7));
   }
 
   // 64:ff9b::/96 and 64:ff9b:1::/48 (NAT64 / IPv4-embedded)
   if (g0 === 0x0064 && g1 === 0xff9b) {
     if (g2 === 0x0001) return true;
     if (g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
-      const octets: [number, number, number, number] = [
-        (g6 >> 8) & 0xff,
-        g6 & 0xff,
-        (g7 >> 8) & 0xff,
-        g7 & 0xff,
-      ];
-      return isPrivateOrReservedIpv4Octets(octets);
+      return isPrivateOrReservedIpv4Octets(embeddedIpv4Octets(g6, g7));
     }
+  }
+
+  // 2002::/16 (6to4 IPv4-embedded)
+  if (g0 === 0x2002) {
+    return isPrivateOrReservedIpv4Octets(embeddedIpv4Octets(g1, g2));
   }
 
   // 100::/64 (discard-only)
   if (g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0) return true;
+
+  // 2001:0000::/32 (Teredo) and 2001:0002::/48 (benchmarking)
+  if (g0 === 0x2001 && g1 === 0x0000) return true;
+  if (g0 === 0x2001 && g1 === 0x0002 && g2 === 0) return true;
 
   // 2001:db8::/32 (documentation)
   if (g0 === 0x2001 && g1 === 0x0db8) return true;
@@ -187,6 +205,17 @@ export function isPrivateOrReservedIp(ip: string): boolean {
   const v6 = parseIpv6Groups(unbracketed);
   if (v6) {
     return isPrivateOrReservedIpv6Groups(v6);
+  }
+  if (unbracketed.length > 0) {
+    try {
+      const parsed = new URL(`http://${unbracketed}`);
+      const canonicalV4 = parseIpv4Octets(parsed.hostname);
+      if (canonicalV4) {
+        return isPrivateOrReservedIpv4Octets(canonicalV4);
+      }
+    } catch {
+      // Not a valid host literal
+    }
   }
   return false;
 }
@@ -308,6 +337,25 @@ export function normalizeIssuerUrl(
   }
   const normalizedPath = parsed.pathname.replace(/\/+$/, "");
   return `${parsed.origin}${normalizedPath}`;
+}
+
+/**
+ * Validates an OAuth / WAG issuer identifier (`iss`) for HTTPS and SSRF safety
+ * while preserving its exact string form (including path and trailing slash)
+ * for RFC 7523 §3 / WAG §6.1 Simple String Comparison.
+ */
+export function assertValidIssuerIdentifier(
+  issuerUrl: string,
+  options: SafeUrlOptions = {},
+): string {
+  const parsed = assertSafeUrl(issuerUrl, options);
+  if (parsed.search !== "" || parsed.hash !== "") {
+    throw new WagVerificationError(
+      "claims_invalid",
+      "Issuer identifier must not contain query or fragment components",
+    );
+  }
+  return issuerUrl.trim();
 }
 
 /**

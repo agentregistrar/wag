@@ -39,33 +39,10 @@ export interface WagClaims {
   nbf?: number;
   jti: string;
   scope?: string;
+  nickname?: string;
   tenant?: string;
   aud_tenant?: string;
-  workspace?: string;
-  agent_id?: string;
-  nickname?: string;
-  platform?: string;
   roles?: string[];
-  ar_steward?: string;
-  [key: string]: unknown;
-}
-
-/** Agent Registrar gateway access token (`ar-gw-access+jwt`) claims. */
-export interface GatewayAccessTokenClaims {
-  iss: string;
-  sub: string;
-  aud: WagAudience;
-  jti: string;
-  iat: number;
-  exp: number;
-  nbf?: number;
-  org_id: string;
-  team_id?: string | null;
-  steward_sub: string;
-  scopes?: string[];
-  scope?: string;
-  external_iss?: string;
-  external_sub?: string;
   [key: string]: unknown;
 }
 
@@ -74,6 +51,14 @@ export interface PublicJwk extends JsonWebKey {
   kty: "EC" | "RSA" | "OKP";
   kid?: string;
   alg?: string;
+  use?: "sig";
+}
+
+/** Private asymmetric JWK usable for WAG / RFC 9068 JWS signing. */
+export interface PrivateJwk extends JsonWebKey {
+  kty: "EC" | "RSA" | "OKP";
+  kid?: string;
+  alg?: SupportedWagAlg;
   use?: "sig";
 }
 
@@ -87,6 +72,24 @@ export type JwksInput =
   | { readonly keys: readonly JsonWebKey[] }
   | readonly JsonWebKey[];
 
+/**
+ * Trusted Workload Identity Provider registration (WAG §6.1 & §6.3).
+ */
+export interface WagProviderRegistration {
+  id?: string;
+  issuer: string;
+  tenantClaimName?: string;
+  tenantClaimValue?: string;
+  subjectPrefix?: string;
+  expectedAudTenant?: string;
+  jwks?: JwksInput | null;
+  jwksUri?: string;
+  profile?: WagIssuerProfile;
+  acceptedTyps?: readonly (string | null)[];
+  allowedAlgorithms?: readonly SupportedWagAlg[];
+  allowUnscopedSharedIssuer?: boolean;
+}
+
 /** Verified Workload Authorization Grant assertion. */
 export interface VerifiedWagAssertion {
   header: WagHeader;
@@ -99,18 +102,42 @@ export interface VerifiedWagAssertion {
   matchedKid: string | null;
   issuedAt: number;
   expiresAt: number;
+  registrationId: string;
+  /** Collision-free, PostgreSQL/JSON-safe compound principal identifier (`${encodeURIComponent(registrationId)}:${encodeURIComponent(subject)}`) per WAG §4. */
+  principalKey: string;
+  displayNickname: string | null;
 }
 
-/** Verified Agent Registrar gateway access token (`ar-gw-access+jwt`). */
-export interface VerifiedGatewayAccessToken {
+/** RFC 8693 / RFC 9068 `act` (actor) claim for delegated access tokens. */
+export interface AccessTokenActorClaim {
+  sub: string;
+  iss?: string;
+  [key: string]: unknown;
+}
+
+/** Standard RFC 9068 JWT OAuth 2.0 access token (`at+jwt`) claims. */
+export interface AccessTokenClaims {
+  iss: string;
+  sub: string;
+  aud: WagAudience;
+  exp: number;
+  iat: number;
+  nbf?: number;
+  jti: string;
+  client_id?: string;
+  scope?: string;
+  scopes?: string[];
+  act?: AccessTokenActorClaim;
+  [key: string]: unknown;
+}
+
+/** Verified RFC 9068 JWT access token (`at+jwt`). */
+export interface VerifiedAccessToken {
   header: WagHeader;
-  claims: GatewayAccessTokenClaims;
+  claims: AccessTokenClaims;
   issuer: string;
   subject: string;
   audience: string;
-  orgId: string;
-  teamId: string | null;
-  stewardSub: string;
   jti: string;
   scopes: string[];
   matchedKid: string | null;

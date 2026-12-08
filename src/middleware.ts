@@ -6,8 +6,17 @@
 import { JwksCache, type JwksCacheOptions } from "./discovery.js";
 import { WagVerificationError, isWagVerificationError } from "./errors.js";
 import { MemoryJtiReplayStore } from "./replay.js";
-import type { JtiReplayStore, VerifiedWagAssertion } from "./types.js";
-import { verifyWagToken, type VerifyWagTokenOptions } from "./verify.js";
+import type {
+  JtiReplayStore,
+  VerifiedAccessToken,
+  VerifiedWagAssertion,
+} from "./types.js";
+import {
+  verifyAccessToken,
+  verifyWagToken,
+  type VerifyAccessTokenOptions,
+  type VerifyWagTokenOptions,
+} from "./verify.js";
 
 export type WagRequestInput =
   | Request
@@ -56,6 +65,45 @@ export interface WagVerifier {
   /** Shared JWKS cache owned by this verifier. */
   readonly jwksCache: JwksCache;
   /** Replay store owned by this verifier (or `null` when explicitly disabled). */
+  readonly replayStore: JtiReplayStore | null;
+}
+
+export interface AccessTokenVerifierConfig extends VerifyAccessTokenOptions {
+  /** Optional `realm` parameter included in `WWW-Authenticate: Bearer` challenges. */
+  realm?: string;
+  /** Optional RFC 9728 `resource_metadata` URL included in `WWW-Authenticate: Bearer` challenges. */
+  resourceMetadataUrl?: string;
+  /** Optional options used when `createAccessTokenVerifier` constructs its default {@link JwksCache}. */
+  jwksCacheOptions?: JwksCacheOptions;
+}
+
+export type AccessTokenRequestVerificationResult =
+  | {
+      ok: true;
+      accessToken: VerifiedAccessToken;
+      token: string;
+    }
+  | {
+      ok: false;
+      error: WagVerificationError;
+      status: number;
+      response: Response;
+    };
+
+export interface AccessTokenVerifier {
+  /** Verifies a raw compact RFC 9068 `at+jwt` access token using the verifier's shared cache. */
+  verify(
+    jwt: string,
+    overrides?: Partial<VerifyAccessTokenOptions>,
+  ): Promise<VerifiedAccessToken>;
+  /** Extracts and verifies a `Bearer` access token from a Fetch `Request` or headers object. */
+  verifyRequest(
+    request: WagRequestInput,
+    overrides?: Partial<AccessTokenVerifierConfig>,
+  ): Promise<AccessTokenRequestVerificationResult>;
+  /** Shared JWKS cache owned by this verifier. */
+  readonly jwksCache: JwksCache;
+  /** Optional replay store (defaults to `null` for reusable bearer access tokens). */
   readonly replayStore: JtiReplayStore | null;
 }
 
@@ -109,6 +157,11 @@ function readAuthorizationHeader(input: WagRequestInput): string | null {
   return null;
 }
 
+function hasAuthorizationHeader(input: WagRequestInput): boolean {
+  const header = readAuthorizationHeader(input);
+  return header !== null && header.trim().length > 0;
+}
+
 /** Extracts a `Bearer <token>` from a `Request`, `Headers`, Express-style request, or raw header string. */
 export function extractBearerToken(input: WagRequestInput): string | null {
   const header = readAuthorizationHeader(input);
@@ -125,7 +178,12 @@ function escapeHeaderQuotedString(value: string): string {
 
 function buildErrorResponse(
   error: WagVerificationError,
-  config: { realm?: string; resourceMetadataUrl?: string },
+  config: {
+    realm?: string;
+    resourceMetadataUrl?: string;
+    requiredScopes?: readonly string[];
+    includeErrorChallenge: boolean;
+  },
 ): Response {
   const status = error.status;
   const headers: Record<string, string> = {
@@ -143,11 +201,32 @@ function buildErrorResponse(
         `resource_metadata="${escapeHeaderQuotedString(config.resourceMetadataUrl)}"`,
       );
     }
-    challengeParts.push(`error="${escapeHeaderQuotedString(error.oauthError)}"`);
-    challengeParts.push(
-      `error_description="${escapeHeaderQuotedString(error.message)}"`,
-    );
-    headers["www-authenticate"] = `Bearer ${challengeParts.join(", ")}`;
+
+    if (config.includeErrorChallenge) {
+      if (status === 403) {
+        challengeParts.push('error="insufficient_scope"');
+        challengeParts.push(
+          `error_description="${escapeHeaderQuotedString(error.message)}"`,
+        );
+        if (config.requiredScopes && config.requiredScopes.length > 0) {
+          challengeParts.push(
+            `scope="${escapeHeaderQuotedString(config.requiredScopes.join(" "))}"`,
+          );
+        }
+      } else {
+        challengeParts.push(
+          `error="${escapeHeaderQuotedString(error.oauthError)}"`,
+        );
+        challengeParts.push(
+          `error_description="${escapeHeaderQuotedString(error.message)}"`,
+        );
+      }
+    }
+
+    headers["www-authenticate"] =
+      challengeParts.length > 0
+        ? `Bearer ${challengeParts.join(", ")}`
+        : "Bearer";
   }
 
   return new Response(JSON.stringify(error.toOAuthErrorBody()), {
@@ -165,6 +244,7 @@ export async function verifyWagRequest(
   request: WagRequestInput,
   config: WagVerifierConfig,
 ): Promise<WagRequestVerificationResult> {
+  const hasAuth = hasAuthorizationHeader(request);
   const token = extractBearerToken(request);
   if (!token) {
     const error = new WagVerificationError(
@@ -176,7 +256,12 @@ export async function verifyWagRequest(
       ok: false,
       error,
       status: error.status,
-      response: buildErrorResponse(error, config),
+      response: buildErrorResponse(error, {
+        realm: config.realm,
+        resourceMetadataUrl: config.resourceMetadataUrl,
+        requiredScopes: config.requiredScopes,
+        includeErrorChallenge: hasAuth,
+      }),
     };
   }
 
@@ -195,7 +280,12 @@ export async function verifyWagRequest(
       ok: false,
       error,
       status: error.status,
-      response: buildErrorResponse(error, config),
+      response: buildErrorResponse(error, {
+        realm: config.realm,
+        resourceMetadataUrl: config.resourceMetadataUrl,
+        requiredScopes: config.requiredScopes,
+        includeErrorChallenge: true,
+      }),
     };
   }
 }
@@ -213,13 +303,14 @@ export function createWagVerifier(config: WagVerifierConfig): WagVerifier {
       ...(config.jwksCacheOptions ?? {}),
     });
 
+  let currentNowMs =
+    config.nowSeconds !== undefined ? config.nowSeconds * 1000 : Date.now();
+
   const replayStore: JtiReplayStore | null =
     config.replayStore === undefined
-      ? new MemoryJtiReplayStore(
-          config.nowSeconds !== undefined
-            ? { now: () => config.nowSeconds! * 1000 }
-            : undefined,
-        )
+      ? new MemoryJtiReplayStore({
+          now: () => currentNowMs,
+        })
       : config.replayStore;
 
   const baseConfig: WagVerifierConfig = {
@@ -232,10 +323,111 @@ export function createWagVerifier(config: WagVerifierConfig): WagVerifier {
     jwksCache,
     replayStore,
     async verify(jwt, overrides) {
-      return verifyWagToken(jwt, { ...baseConfig, ...(overrides ?? {}) });
+      const merged = { ...baseConfig, ...(overrides ?? {}) };
+      currentNowMs =
+        merged.nowSeconds !== undefined ? merged.nowSeconds * 1000 : Date.now();
+      return verifyWagToken(jwt, merged);
     },
     async verifyRequest(request, overrides) {
-      return verifyWagRequest(request, { ...baseConfig, ...(overrides ?? {}) });
+      const merged = { ...baseConfig, ...(overrides ?? {}) };
+      currentNowMs =
+        merged.nowSeconds !== undefined ? merged.nowSeconds * 1000 : Date.now();
+      return verifyWagRequest(request, merged);
+    },
+  };
+}
+
+/**
+ * Verifies an incoming HTTP request carrying an `Authorization: Bearer <at+jwt>`
+ * header using {@link verifyAccessToken}, returning RFC 6750 §3.1 / RFC 9728
+ * `WWW-Authenticate` challenges on failure.
+ */
+export async function verifyAccessTokenRequest(
+  request: WagRequestInput,
+  config: AccessTokenVerifierConfig,
+): Promise<AccessTokenRequestVerificationResult> {
+  const hasAuth = hasAuthorizationHeader(request);
+  const token = extractBearerToken(request);
+  if (!token) {
+    const error = new WagVerificationError(
+      "invalid_token",
+      "Missing or malformed Authorization: Bearer <token> header",
+      { oauthError: "invalid_token", status: 401 },
+    );
+    return {
+      ok: false,
+      error,
+      status: error.status,
+      response: buildErrorResponse(error, {
+        realm: config.realm,
+        resourceMetadataUrl: config.resourceMetadataUrl,
+        requiredScopes: config.requiredScopes,
+        includeErrorChallenge: hasAuth,
+      }),
+    };
+  }
+
+  try {
+    const accessToken = await verifyAccessToken(token, config);
+    return { ok: true, accessToken, token };
+  } catch (err) {
+    const error = isWagVerificationError(err)
+      ? err
+      : new WagVerificationError(
+          "invalid_token",
+          err instanceof Error ? err.message : "Access token verification failed",
+          { oauthError: "invalid_token", status: 401, cause: err },
+        );
+    return {
+      ok: false,
+      error,
+      status: error.status,
+      response: buildErrorResponse(error, {
+        realm: config.realm,
+        resourceMetadataUrl: config.resourceMetadataUrl,
+        requiredScopes: config.requiredScopes,
+        includeErrorChallenge: true,
+      }),
+    };
+  }
+}
+
+/**
+ * Creates a reusable RFC 9068 `at+jwt` access token verifier with a shared
+ * {@link JwksCache}. Unlike {@link createWagVerifier}, `replayStore` defaults
+ * to `null` because bearer access tokens may be reused across multiple requests
+ * within their TTL unless single-use tracking is explicitly configured.
+ */
+export function createAccessTokenVerifier(
+  config: AccessTokenVerifierConfig,
+): AccessTokenVerifier {
+  const jwksCache =
+    config.jwksCache ??
+    new JwksCache({
+      fetch: config.fetch,
+      allowInsecureLocalhost: config.allowInsecureLocalhost,
+      ...(config.jwksCacheOptions ?? {}),
+    });
+
+  const replayStore: JtiReplayStore | null = config.replayStore ?? null;
+
+  const baseConfig: AccessTokenVerifierConfig = {
+    ...config,
+    jwksCache,
+    replayStore,
+  };
+
+  return {
+    jwksCache,
+    replayStore,
+    async verify(jwt, overrides) {
+      return verifyAccessToken(jwt, { ...baseConfig, ...(overrides ?? {}) });
+    },
+    async verifyRequest(request, overrides) {
+      return verifyAccessTokenRequest(request, {
+        ...baseConfig,
+        ...(overrides ?? {}),
+      });
     },
   };
 }

@@ -1,9 +1,10 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import {
-  GW_ACCESS_TOKEN_TYP,
   JwksCache,
+  KNOWN_SHARED_WAG_ISSUERS,
   MemoryJtiReplayStore,
   OAUTH_ACCESS_TOKEN_TYPE,
+  OAUTH_JWT_ACCESS_TOKEN_TYP,
   SUPPORTED_WAG_ALGS,
   WAG_GRANT_PROFILE,
   WAG_GRANT_TYPE_JWT_BEARER,
@@ -16,15 +17,21 @@ import {
   buildDiscoveryUrls,
   buildProtectedResourceMetadata,
   buildWagAsMetadata,
+  createAccessTokenVerifier,
+  createWagTokenEndpoint,
   createWagVerifier,
   discoverProtectedResource,
   discoverWagIssuer,
   exchangeTokenForWag,
   exchangeWagGrant,
+  exportPublicJwk,
   extractBearerToken,
+  generateWagKeyPair,
   isPrivateOrReservedIp,
   normalizeJwtTyp,
-  verifyGatewayAccessToken,
+  signAccessToken,
+  signWagToken,
+  verifyAccessToken,
   verifyWagRequest,
   verifyWagToken,
   type SupportedWagAlg,
@@ -703,7 +710,7 @@ describe("RFC 7523 & RFC 8693 exchange helpers and metadata builders", () => {
 
     // 1. Access token -> WAG
     const res1 = await exchangeTokenForWag({
-      tokenEndpoint: "https://agentregistrar.dev/api/oauth/token",
+      tokenEndpoint: "https://idp.example.com/oauth/token",
       subjectToken: "mca_token_123",
       audience: "https://mcp.datadoghq.com",
       scope: "metrics:read",
@@ -717,7 +724,7 @@ describe("RFC 7523 & RFC 8693 exchange helpers and metadata builders", () => {
 
     // 2. 1-step transitive WAG -> WAG
     await exchangeTokenForWag({
-      tokenEndpoint: "https://agentregistrar.dev/api/oauth/token",
+      tokenEndpoint: "https://idp.example.com/oauth/token",
       subjectToken: "inbound.claude.wag",
       subjectTokenType: WAG_TOKEN_TYPE,
       audience: "https://mcp.datadoghq.com",
@@ -732,11 +739,11 @@ describe("RFC 7523 & RFC 8693 exchange helpers and metadata builders", () => {
   it("discovers RFC 9728 PRM and builds conformant PRM & RFC 8414 AS metadata", async () => {
     const prm = buildProtectedResourceMetadata({
       resource: AUDIENCE,
-      authorizationServers: ["https://agentregistrar.dev"],
+      authorizationServers: ["https://as.example.com"],
       scopesSupported: ["tools:read"],
     });
     expect(prm.resource).toBe(AUDIENCE);
-    expect(prm.authorization_servers).toEqual(["https://agentregistrar.dev"]);
+    expect(prm.authorization_servers).toEqual(["https://as.example.com"]);
     expect(prm.bearer_methods_supported).toEqual(["header"]);
 
     const mockFetch: typeof fetch = async (url) => {
@@ -747,13 +754,13 @@ describe("RFC 7523 & RFC 8693 exchange helpers and metadata builders", () => {
     };
     const discovered = await discoverProtectedResource(AUDIENCE, { fetch: mockFetch });
     expect(discovered.metadata.authorization_servers).toEqual([
-      "https://agentregistrar.dev",
+      "https://as.example.com",
     ]);
 
     const asMeta = buildWagAsMetadata({
-      issuer: "https://agentregistrar.dev",
-      tokenEndpoint: "https://agentregistrar.dev/api/oauth/token",
-      jwksUri: "https://agentregistrar.dev/.well-known/jwks.json",
+      issuer: "https://as.example.com",
+      tokenEndpoint: "https://as.example.com/oauth/token",
+      jwksUri: "https://as.example.com/.well-known/jwks.json",
     });
     expect(asMeta.response_types_supported).toEqual([]);
     expect(asMeta.grant_types_supported).toContain(WAG_GRANT_TYPE_JWT_BEARER);
@@ -763,106 +770,186 @@ describe("RFC 7523 & RFC 8693 exchange helpers and metadata builders", () => {
   });
 });
 
-describe("verifyGatewayAccessToken (ar-gw-access+jwt)", () => {
-  const BROKER_ISS = "https://agentregistrar.dev";
-  const GW_AUD = "https://gw.acme.internal/mcp";
-  const ORG_ID = "00000000-0000-4000-8000-000000000001";
+describe("verifyAccessToken (RFC 9068 at+jwt)", () => {
+  const AS_ISS = "https://auth.example.com";
+  const RESOURCE_AUD = "https://mcp.example.com/mcp";
 
-  it("verifies valid gateway access token with mandatory expectedAudience & expectedOrgId", async () => {
+  it("verifies valid RFC 9068 at+jwt access token with scope, client_id, and act claim", async () => {
     const kp = keyPairs.ES256;
-    const jwt = await signTestJwt(
-      kp,
-      {
-        iss: BROKER_ISS,
-        sub: "agt_01",
-        aud: GW_AUD,
-        jti: "gwat_01",
-        iat: NOW,
-        nbf: NOW - 5,
-        exp: NOW + 300,
-        org_id: ORG_ID,
-        team_id: "00000000-0000-4000-8000-000000000099",
-        steward_sub: "hum_01",
-        scopes: ["tools:read"],
-        scope: "tools:read metrics:read",
+    const jwt = await signAccessToken({
+      issuer: AS_ISS,
+      subject: "wimse://idp.example.com/agent/agt_01",
+      audience: RESOURCE_AUD,
+      key: kp.privateKey,
+      alg: kp.alg,
+      kid: kp.kid,
+      jti: "at_01",
+      issuedAt: NOW,
+      ttlSeconds: 300,
+      clientId: "agent_client_1",
+      scope: ["tools:read", "metrics:read"],
+      actor: {
+        sub: "wimse://idp.example.com/agent/agt_01",
+        iss: ISSUER,
       },
-      { typ: GW_ACCESS_TOKEN_TYP },
-    );
-
-    const verified = await verifyGatewayAccessToken(jwt, {
-      expectedIssuer: BROKER_ISS,
-      expectedAudience: GW_AUD,
-      expectedOrgId: ORG_ID,
-      jwks: { keys: [kp.publicJwk] },
-      nowSeconds: NOW,
     });
 
-    expect(verified.orgId).toBe(ORG_ID);
-    expect(verified.teamId).toBe("00000000-0000-4000-8000-000000000099");
-    expect(verified.stewardSub).toBe("hum_01");
+    const verified = await verifyAccessToken(jwt, {
+      expectedIssuer: AS_ISS,
+      expectedAudience: RESOURCE_AUD,
+      jwks: { keys: [kp.publicJwk] },
+      nowSeconds: NOW,
+      requiredScopes: ["tools:read"],
+    });
+
+    expect(verified.header.typ).toBe(OAUTH_JWT_ACCESS_TOKEN_TYP);
+    expect(verified.issuer).toBe(AS_ISS);
+    expect(verified.subject).toBe("wimse://idp.example.com/agent/agt_01");
+    expect(verified.audience).toBe(RESOURCE_AUD);
+    expect(verified.jti).toBe("at_01");
     expect(verified.scopes).toEqual(["tools:read", "metrics:read"]);
+    expect(verified.claims.client_id).toBe("agent_client_1");
+    expect(verified.claims.act).toEqual({
+      sub: "wimse://idp.example.com/agent/agt_01",
+      iss: ISSUER,
+    });
   });
 
-  it("rejects mismatched org_id, missing mandatory options, future iat, and exceeded TTL", async () => {
+  it("rejects mismatched typ, missing mandatory options, insufficient_scope (403), invalid act, and exceeded TTL", async () => {
     const kp = keyPairs.ES256;
-    const jwt = await signTestJwt(
-      kp,
-      {
-        iss: BROKER_ISS,
-        sub: "agt_01",
-        aud: GW_AUD,
-        jti: "gwat_02",
-        iat: NOW,
-        exp: NOW + 300,
-        org_id: ORG_ID,
-        steward_sub: "hum_01",
-      },
-      { typ: GW_ACCESS_TOKEN_TYP },
-    );
+    const atJwt = await signAccessToken({
+      issuer: AS_ISS,
+      subject: "agt_01",
+      audience: RESOURCE_AUD,
+      key: kp.privateKey,
+      alg: kp.alg,
+      kid: kp.kid,
+      jti: "at_02",
+      issuedAt: NOW,
+      ttlSeconds: 300,
+      scope: "tools:read",
+    });
 
     await expect(
-      verifyGatewayAccessToken(jwt, {
-        expectedIssuer: BROKER_ISS,
-        expectedAudience: GW_AUD,
-        expectedOrgId: "00000000-0000-4000-8000-999999999999",
-        jwks: { keys: [kp.publicJwk] },
-        nowSeconds: NOW,
-      }),
-    ).rejects.toMatchObject({ code: "org_mismatch" });
-
-    await expect(
-      verifyGatewayAccessToken(jwt, {
-        expectedIssuer: BROKER_ISS,
+      verifyAccessToken(atJwt, {
+        expectedIssuer: AS_ISS,
         expectedAudience: "",
-        expectedOrgId: ORG_ID,
         jwks: { keys: [kp.publicJwk] },
         nowSeconds: NOW,
       }),
     ).rejects.toMatchObject({ code: "invalid_request" });
 
+    await expect(
+      verifyAccessToken(atJwt, {
+        expectedIssuer: AS_ISS,
+        expectedAudience: RESOURCE_AUD,
+        requiredScopes: ["tools:read", "tools:write"],
+        jwks: { keys: [kp.publicJwk] },
+        nowSeconds: NOW,
+      }),
+    ).rejects.toMatchObject({
+      code: "insufficient_scope",
+      oauthError: "insufficient_scope",
+      status: 403,
+    });
+
+    const wrongTyp = await signTestJwt(kp, {
+      iss: AS_ISS,
+      sub: "agt_01",
+      aud: RESOURCE_AUD,
+      jti: "at_wrong_typ",
+      iat: NOW,
+      exp: NOW + 300,
+    });
+    await expect(
+      verifyAccessToken(wrongTyp, {
+        expectedIssuer: AS_ISS,
+        expectedAudience: RESOURCE_AUD,
+        jwks: { keys: [kp.publicJwk] },
+        nowSeconds: NOW,
+      }),
+    ).rejects.toMatchObject({ code: "jwt_typ_invalid" });
+
+    const badAct = await signTestJwt(
+      kp,
+      {
+        iss: AS_ISS,
+        sub: "agt_01",
+        aud: RESOURCE_AUD,
+        jti: "at_bad_act",
+        iat: NOW,
+        exp: NOW + 300,
+        act: { iss: ISSUER },
+      },
+      { typ: OAUTH_JWT_ACCESS_TOKEN_TYP },
+    );
+    await expect(
+      verifyAccessToken(badAct, {
+        expectedIssuer: AS_ISS,
+        expectedAudience: RESOURCE_AUD,
+        jwks: { keys: [kp.publicJwk] },
+        nowSeconds: NOW,
+      }),
+    ).rejects.toMatchObject({ code: "claims_invalid" });
+
     const longLived = await signTestJwt(
       kp,
       {
-        iss: BROKER_ISS,
+        iss: AS_ISS,
         sub: "agt_01",
-        aud: GW_AUD,
-        jti: "gwat_03",
+        aud: RESOURCE_AUD,
+        jti: "at_03",
         iat: NOW,
         exp: NOW + 3601,
-        org_id: ORG_ID,
-        steward_sub: "hum_01",
       },
-      { typ: GW_ACCESS_TOKEN_TYP },
+      { typ: OAUTH_JWT_ACCESS_TOKEN_TYP },
     );
     await expect(
-      verifyGatewayAccessToken(longLived, {
-        expectedIssuer: BROKER_ISS,
-        expectedAudience: GW_AUD,
-        expectedOrgId: ORG_ID,
+      verifyAccessToken(longLived, {
+        expectedIssuer: AS_ISS,
+        expectedAudience: RESOURCE_AUD,
         jwks: { keys: [kp.publicJwk] },
         nowSeconds: NOW,
       }),
     ).rejects.toMatchObject({ code: "token_ttl_exceeded" });
+  });
+
+  it("allows multiple MCP requests with createAccessTokenVerifier (no jti replay by default)", async () => {
+    const kp = keyPairs.ES256;
+    const atJwt = await signAccessToken({
+      issuer: AS_ISS,
+      subject: "agt_01",
+      audience: RESOURCE_AUD,
+      key: kp.privateKey,
+      alg: kp.alg,
+      kid: kp.kid,
+      jti: "at_reusable_1",
+      issuedAt: NOW,
+      ttlSeconds: 300,
+      scope: "tools:read",
+    });
+
+    const verifier = createAccessTokenVerifier({
+      expectedIssuer: AS_ISS,
+      expectedAudience: RESOURCE_AUD,
+      jwks: { keys: [kp.publicJwk] },
+      nowSeconds: NOW,
+      requiredScopes: ["tools:read"],
+    });
+    expect(verifier.replayStore).toBeNull();
+
+    const r1 = await verifier.verifyRequest(
+      new Request(RESOURCE_AUD, {
+        headers: { authorization: `Bearer ${atJwt}` },
+      }),
+    );
+    const r2 = await verifier.verifyRequest(
+      new Request(RESOURCE_AUD, {
+        headers: { authorization: `Bearer ${atJwt}` },
+      }),
+    );
+    expect(r1.ok).toBe(true);
+    expect(r2.ok).toBe(true);
   });
 });
 
@@ -1001,5 +1088,650 @@ describe("Drop-in middleware (createWagVerifier & verifyWagRequest)", () => {
         nowSeconds: NOW,
       }),
     ).rejects.toMatchObject({ code: "jwks_no_matching_key" });
+  });
+});
+
+describe("v0.2.0 security hardening, signing, multi-provider, token endpoint, and RFC 6750", () => {
+  it("rejects NaN / out-of-range numeric options and non-finite MemoryJtiReplayStore expiry", async () => {
+    const kp = keyPairs.ES256;
+    const jwt = await signTestJwt(kp, baseWagClaims());
+
+    await expect(
+      verifyWagToken(jwt, {
+        expectedIssuer: ISSUER,
+        expectedAudience: AUDIENCE,
+        jwks: { keys: [kp.publicJwk] },
+        clockSkewSeconds: Number.NaN,
+        nowSeconds: NOW,
+      }),
+    ).rejects.toMatchObject({ code: "invalid_request" });
+
+    await expect(
+      verifyWagToken(jwt, {
+        expectedIssuer: ISSUER,
+        expectedAudience: AUDIENCE,
+        jwks: { keys: [kp.publicJwk] },
+        maxTtlSeconds: 901,
+        nowSeconds: NOW,
+      }),
+    ).rejects.toMatchObject({ code: "invalid_request" });
+
+    await expect(
+      verifyWagToken(jwt, {
+        expectedIssuer: ISSUER,
+        expectedAudience: AUDIENCE,
+        jwks: { keys: [kp.publicJwk] },
+        nowSeconds: Number.NaN,
+      }),
+    ).rejects.toMatchObject({ code: "invalid_request" });
+
+    const store = new MemoryJtiReplayStore();
+    await expect(store.consume(ISSUER, "jti-nan", Number.NaN)).rejects.toThrow(
+      RangeError,
+    );
+  });
+
+  it("rejects RFC 7515 §4.1.11 crit header and handles normalizeJwtTyp edge cases", async () => {
+    const kp = keyPairs.ES256;
+    const critJwt = await signTestJwt(kp, baseWagClaims(), {
+      crit: ["exp"],
+    });
+
+    await expect(
+      verifyWagToken(critJwt, {
+        expectedIssuer: ISSUER,
+        expectedAudience: AUDIENCE,
+        jwks: { keys: [kp.publicJwk] },
+        nowSeconds: NOW,
+      }),
+    ).rejects.toMatchObject({ code: "jwt_header_forbidden" });
+
+    expect(normalizeJwtTyp("application/vnd/foo+jwt")).toBe(
+      "application/vnd/foo+jwt",
+    );
+    expect(normalizeJwtTyp("application/")).toBe("application/");
+  });
+
+  it("blocks extended IPv6 transition/embedded addresses and obfuscated IPv4 literals", () => {
+    for (const url of [
+      "https://[::127.0.0.1]/jwks.json",
+      "https://[::169.254.169.254]/jwks.json",
+      "https://[2002:a9fe:a9fe::1]/jwks.json",
+      "https://[2002:7f00:0001::1]/jwks.json",
+      "https://[2001:0000::1]/jwks.json",
+    ]) {
+      expect(() => assertSafeUrl(url)).toThrow(WagVerificationError);
+    }
+
+    expect(isPrivateOrReservedIp("012.0.0.1")).toBe(true);
+    expect(isPrivateOrReservedIp("127.1")).toBe(true);
+    expect(isPrivateOrReservedIp("0x7f.0.0.1")).toBe(true);
+    expect(isPrivateOrReservedIp("2130706433")).toBe(true);
+    expect(isPrivateOrReservedIp("1.1.1.1")).toBe(false);
+  });
+
+  it("fails closed on unscoped KNOWN_SHARED_WAG_ISSUERS and succeeds when scoped", async () => {
+    const sharedIssuer = KNOWN_SHARED_WAG_ISSUERS[0];
+    const kp = keyPairs.ES256;
+    const jwt = await signTestJwt(
+      kp,
+      baseWagClaims({
+        iss: sharedIssuer,
+        tenant: "org_scoped",
+      }),
+    );
+
+    await expect(
+      verifyWagToken(jwt, {
+        expectedIssuer: sharedIssuer,
+        expectedAudience: AUDIENCE,
+        jwks: { keys: [kp.publicJwk] },
+        nowSeconds: NOW,
+      }),
+    ).rejects.toMatchObject({
+      code: "shared_issuer_unscoped",
+      oauthError: "invalid_grant",
+      status: 401,
+    });
+
+    const verified = await verifyWagToken(jwt, {
+      expectedIssuer: sharedIssuer,
+      expectedAudience: AUDIENCE,
+      tenantClaimName: "tenant",
+      tenantClaimValue: "org_scoped",
+      jwks: { keys: [kp.publicJwk] },
+      nowSeconds: NOW,
+    });
+    expect(verified.registrationId).toBe(`${sharedIssuer}#tenant=org_scoped`);
+    expect(verified.principalKey).toBe(
+      `${encodeURIComponent(`${sharedIssuer}#tenant=org_scoped`)}:${encodeURIComponent("wimse://idp.example.com/issuers/org_acme/agent/agt_01")}`,
+    );
+    expect(verified.principalKey).not.toContain("\0");
+  });
+
+  it("supports multi-provider registrations with isolated JWKS, scoped replay, and ambiguity detection", async () => {
+    const dedicatedKp = await generateWagKeyPair("ES256", { kid: "ded-1" });
+    const tenantAKp = await generateWagKeyPair("EdDSA", { kid: "ten-a" });
+    const tenantBKp = await generateWagKeyPair("ES384", { kid: "ten-b" });
+    const sharedIssuer = KNOWN_SHARED_WAG_ISSUERS[0];
+    const replayStore = new MemoryJtiReplayStore({ now: () => NOW * 1000 });
+
+    const providers = [
+      {
+        id: "reg-dedicated",
+        issuer: ISSUER,
+        jwks: { keys: [dedicatedKp.publicJwk] },
+      },
+      {
+        id: "reg-tenant-a",
+        issuer: sharedIssuer,
+        tenantClaimName: "tenant",
+        tenantClaimValue: "org_a",
+        profile: "claude_tag" as const,
+        jwks: { keys: [tenantAKp.publicJwk] },
+      },
+      {
+        id: "reg-tenant-b",
+        issuer: sharedIssuer,
+        tenantClaimName: "tenant",
+        tenantClaimValue: "org_b",
+        profile: "claude_tag" as const,
+        jwks: { keys: [tenantBKp.publicJwk] },
+      },
+    ];
+
+    const dedJwt = await signWagToken({
+      issuer: ISSUER,
+      subject: "wimse://idp.example.com/agent/ded",
+      audience: AUDIENCE,
+      key: dedicatedKp.privateJwk,
+      jti: "shared-jti",
+      issuedAt: NOW,
+    });
+    const tenantAJwt = await signWagToken({
+      issuer: sharedIssuer,
+      subject: "wimse://identity.anthropic.com/org/org_a/agent/1",
+      audience: AUDIENCE,
+      key: tenantAKp.privateJwk,
+      typ: "JWT",
+      jti: "shared-jti",
+      tenant: "org_a",
+      issuedAt: NOW,
+    });
+    const tenantBJwt = await signWagToken({
+      issuer: sharedIssuer,
+      subject: "wimse://identity.anthropic.com/org/org_b/agent/1",
+      audience: AUDIENCE,
+      key: tenantBKp.privateJwk,
+      jti: "shared-jti",
+      tenant: "org_b",
+      issuedAt: NOW,
+    });
+
+    const vDed = await verifyWagToken(dedJwt, {
+      providers,
+      expectedAudience: AUDIENCE,
+      replayStore,
+      nowSeconds: NOW,
+    });
+    const vA = await verifyWagToken(tenantAJwt, {
+      providers,
+      expectedAudience: AUDIENCE,
+      replayStore,
+      nowSeconds: NOW,
+    });
+    const vB = await verifyWagToken(tenantBJwt, {
+      providers,
+      expectedAudience: AUDIENCE,
+      replayStore,
+      nowSeconds: NOW,
+    });
+
+    expect(vDed.registrationId).toBe("reg-dedicated");
+    expect(vA.registrationId).toBe("reg-tenant-a");
+    expect(vB.registrationId).toBe("reg-tenant-b");
+    expect(vA.principalKey).toBe(
+      `reg-tenant-a:${encodeURIComponent("wimse://identity.anthropic.com/org/org_a/agent/1")}`,
+    );
+    expect(vA.principalKey).not.toContain("\0");
+
+    // Cross-registration key isolation: tenant A JWT signed with tenant B key fails
+    const spoofedAJwt = await signWagToken({
+      issuer: sharedIssuer,
+      subject: "wimse://identity.anthropic.com/org/org_a/agent/1",
+      audience: AUDIENCE,
+      key: tenantBKp.privateJwk,
+      jti: "spoof-1",
+      tenant: "org_a",
+      issuedAt: NOW,
+    });
+    await expect(
+      verifyWagToken(spoofedAJwt, {
+        providers,
+        expectedAudience: AUDIENCE,
+        nowSeconds: NOW,
+      }),
+    ).rejects.toMatchObject({ code: "jwks_no_matching_key" });
+
+    // Replay within the same registration fails
+    await expect(
+      verifyWagToken(tenantAJwt, {
+        providers,
+        expectedAudience: AUDIENCE,
+        replayStore,
+        nowSeconds: NOW,
+      }),
+    ).rejects.toMatchObject({ code: "jti_replayed" });
+
+    // Overlapping registrations fail closed with ambiguous_provider_registration
+    await expect(
+      verifyWagToken(dedJwt, {
+        providers: [
+          { id: "r1", issuer: ISSUER, jwks: { keys: [dedicatedKp.publicJwk] } },
+          { id: "r2", issuer: ISSUER, jwks: { keys: [dedicatedKp.publicJwk] } },
+        ],
+        expectedAudience: AUDIENCE,
+        nowSeconds: NOW,
+      }),
+    ).rejects.toMatchObject({ code: "ambiguous_provider_registration" });
+  });
+
+  it("validates runtime claim types (roles, nickname, tenant, aud_tenant) and sanitizes displayNickname", async () => {
+    const kp = keyPairs.ES256;
+
+    const badRoles = await signTestJwt(
+      kp,
+      baseWagClaims({ roles: "not-databases-team" }),
+    );
+    await expect(
+      verifyWagToken(badRoles, {
+        expectedIssuer: ISSUER,
+        expectedAudience: AUDIENCE,
+        jwks: { keys: [kp.publicJwk] },
+        nowSeconds: NOW,
+      }),
+    ).rejects.toMatchObject({ code: "claims_invalid" });
+
+    const badNickname = await signTestJwt(kp, baseWagClaims({ nickname: 123 }));
+    await expect(
+      verifyWagToken(badNickname, {
+        expectedIssuer: ISSUER,
+        expectedAudience: AUDIENCE,
+        jwks: { keys: [kp.publicJwk] },
+        nowSeconds: NOW,
+      }),
+    ).rejects.toMatchObject({ code: "claims_invalid" });
+
+    const longNick = `  \u0007${"a".repeat(80)}  `;
+    const nickJwt = await signTestJwt(
+      kp,
+      baseWagClaims({
+        nickname: longNick,
+        roles: ["databases-team"],
+      }),
+    );
+    const verified = await verifyWagToken(nickJwt, {
+      expectedIssuer: ISSUER,
+      expectedAudience: AUDIENCE,
+      jwks: { keys: [kp.publicJwk] },
+      nowSeconds: NOW,
+    });
+    expect(verified.displayNickname).toBe("a".repeat(64));
+  });
+
+  it("generates keys, exports public JWKs, and signs WAG tokens across all 5 algorithms", async () => {
+    for (const alg of SUPPORTED_WAG_ALGS) {
+      const pair = await generateWagKeyPair(alg);
+      const pub = await exportPublicJwk(pair.privateJwk, {
+        kid: pair.kid,
+        alg,
+      });
+      expect(pub.use).toBe("sig");
+      expect((pub as unknown as Record<string, unknown>).d).toBeUndefined();
+
+      const jwt = await signWagToken({
+        issuer: ISSUER,
+        subject: "wimse://idp.example.com/agent/signer",
+        audience: AUDIENCE,
+        key: pair.privateKey,
+        alg,
+        kid: pair.kid,
+        issuedAt: NOW,
+        scope: ["tools:read"],
+        nickname: "planner",
+      });
+
+      const verified = await verifyWagToken(jwt, {
+        expectedIssuer: ISSUER,
+        expectedAudience: AUDIENCE,
+        jwks: { keys: [pub] },
+        nowSeconds: NOW,
+      });
+      expect(verified.header.alg).toBe(alg);
+      expect(verified.displayNickname).toBe("planner");
+    }
+
+    const pair = keyPairs.ES256;
+    await expect(
+      signWagToken({
+        issuer: "http://idp.example.com",
+        subject: "agt",
+        audience: AUDIENCE,
+        key: pair.privateKey,
+      }),
+    ).rejects.toMatchObject({ code: "ssrf_blocked" });
+
+    await expect(
+      signWagToken({
+        issuer: ISSUER,
+        subject: "agt",
+        audience: AUDIENCE,
+        key: pair.privateKey,
+        nickname: "x".repeat(65),
+      }),
+    ).rejects.toMatchObject({ code: "claims_invalid" });
+  });
+
+  it("runs full end-to-end WAG flow: signWagToken -> exchangeWagGrant -> createWagTokenEndpoint -> createAccessTokenVerifier", async () => {
+    const workloadKp = await generateWagKeyPair("ES256", { kid: "workload-1" });
+    const asKp = await generateWagKeyPair("EdDSA", { kid: "as-1" });
+    const asIssuer = "https://as.example.com";
+    const mcpResource = "https://mcp.example.com/mcp";
+
+    const tokenEndpoint = createWagTokenEndpoint({
+      expectedIssuer: ISSUER,
+      expectedAudience: asIssuer,
+      jwks: { keys: [workloadKp.publicJwk] },
+      allowedResources: [mcpResource],
+      requireResource: true,
+      allowedScopes: ["tools:read", "metrics:read"],
+      nowSeconds: NOW,
+      accessTokenSigner: {
+        issuer: asIssuer,
+        key: asKp.privateJwk,
+        ttlSeconds: 300,
+      },
+    });
+
+    const wagJwt = await signWagToken({
+      issuer: ISSUER,
+      subject: "wimse://idp.example.com/agent/e2e",
+      audience: asIssuer,
+      key: workloadKp.privateJwk,
+      jti: "wag-e2e-1",
+      issuedAt: NOW,
+      scope: "tools:read metrics:read",
+    });
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const req = new Request(String(input), init);
+      return tokenEndpoint.handle(req);
+    };
+
+    const tokenResponse = await exchangeWagGrant({
+      tokenEndpoint: `${asIssuer}/oauth/token`,
+      assertion: wagJwt,
+      resource: mcpResource,
+      scope: "tools:read",
+      fetch: mockFetch,
+    });
+
+    expect(tokenResponse.token_type).toBe("Bearer");
+    expect(tokenResponse.expires_in).toBe(300);
+    expect(tokenResponse.scope).toBe("tools:read");
+    expect((tokenResponse as Record<string, unknown>).refresh_token).toBeUndefined();
+
+    // Verify issued at+jwt across multiple MCP requests
+    const mcpVerifier = createAccessTokenVerifier({
+      expectedIssuer: asIssuer,
+      expectedAudience: mcpResource,
+      jwks: { keys: [asKp.publicJwk] },
+      nowSeconds: NOW,
+      requiredScopes: ["tools:read"],
+    });
+    const mcpReq1 = await mcpVerifier.verifyRequest(
+      new Request(mcpResource, {
+        headers: { authorization: `Bearer ${tokenResponse.access_token}` },
+      }),
+    );
+    const mcpReq2 = await mcpVerifier.verifyRequest(
+      new Request(mcpResource, {
+        headers: { authorization: `Bearer ${tokenResponse.access_token}` },
+      }),
+    );
+    expect(mcpReq1.ok).toBe(true);
+    expect(mcpReq2.ok).toBe(true);
+    if (mcpReq1.ok) {
+      expect(mcpReq1.accessToken.subject).toBe(
+        `${encodeURIComponent(ISSUER)}:${encodeURIComponent("wimse://idp.example.com/agent/e2e")}`,
+      );
+      expect(mcpReq1.accessToken.claims.act).toBeUndefined();
+    }
+
+    // Custom resolveSubject, resolveActor, and ttlSeconds validation
+    const delegatedEndpoint = createWagTokenEndpoint({
+      expectedIssuer: ISSUER,
+      expectedAudience: asIssuer,
+      jwks: { keys: [workloadKp.publicJwk] },
+      allowedResources: [mcpResource],
+      nowSeconds: NOW,
+      accessTokenSigner: {
+        issuer: asIssuer,
+        key: asKp.privateJwk,
+        ttlSeconds: 120,
+        resolveSubject: () => "user_human_42",
+        resolveActor: (ctx) => ({
+          sub: ctx.assertion.principalKey,
+          iss: ctx.assertion.issuer,
+        }),
+      },
+    });
+    const delegatedWag = await signWagToken({
+      issuer: ISSUER,
+      subject: "wimse://idp.example.com/agent/delegated",
+      audience: asIssuer,
+      key: workloadKp.privateJwk,
+      jti: "wag-delegated-1",
+      issuedAt: NOW,
+      scope: "tools:read",
+    });
+    const delTokenRes = await exchangeWagGrant({
+      tokenEndpoint: `${asIssuer}/oauth/token`,
+      assertion: delegatedWag,
+      resource: mcpResource,
+      fetch: async (input, init) =>
+        delegatedEndpoint.handle(new Request(String(input), init)),
+    });
+    const verifiedDelegated = await mcpVerifier.verify(delTokenRes.access_token);
+    expect(verifiedDelegated.subject).toBe("user_human_42");
+    expect(verifiedDelegated.claims.act).toEqual({
+      sub: `${encodeURIComponent(ISSUER)}:${encodeURIComponent("wimse://idp.example.com/agent/delegated")}`,
+      iss: ISSUER,
+    });
+
+    const badTtlEndpoint = createWagTokenEndpoint({
+      expectedIssuer: ISSUER,
+      expectedAudience: asIssuer,
+      jwks: { keys: [workloadKp.publicJwk] },
+      nowSeconds: NOW,
+      accessTokenSigner: {
+        issuer: asIssuer,
+        key: asKp.privateJwk,
+        ttlSeconds: Number.NaN,
+        defaultAudience: mcpResource,
+      },
+    });
+    const badTtlWag = await signWagToken({
+      issuer: ISSUER,
+      subject: "wimse://idp.example.com/agent/bad-ttl",
+      audience: asIssuer,
+      key: workloadKp.privateJwk,
+      jti: "wag-bad-ttl-1",
+      issuedAt: NOW,
+    });
+    const badTtlRes = await badTtlEndpoint.handle(
+      new Request(`${asIssuer}/oauth/token`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: WAG_GRANT_TYPE_JWT_BEARER,
+          assertion: badTtlWag,
+          resource: mcpResource,
+        }).toString(),
+      }),
+    );
+    expect(badTtlRes.status).toBe(400);
+    expect(await badTtlRes.json()).toMatchObject({ error: "invalid_request" });
+
+    // Replayed jti -> HTTP 400 invalid_grant
+    const replayRes = await tokenEndpoint.handle(
+      new Request(`${asIssuer}/oauth/token`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: WAG_GRANT_TYPE_JWT_BEARER,
+          assertion: wagJwt,
+          resource: mcpResource,
+        }).toString(),
+      }),
+    );
+    expect(replayRes.status).toBe(400);
+    expect(await replayRes.json()).toMatchObject({ error: "invalid_grant" });
+
+    // Unsupported grant_type -> HTTP 400 unsupported_grant_type
+    const badGrantRes = await tokenEndpoint.handle(
+      new Request(`${asIssuer}/oauth/token`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "client_credentials",
+          assertion: wagJwt,
+          resource: mcpResource,
+        }).toString(),
+      }),
+    );
+    expect(badGrantRes.status).toBe(400);
+    expect(await badGrantRes.json()).toMatchObject({
+      error: "unsupported_grant_type",
+    });
+
+    // Invalid resource -> HTTP 400 invalid_target
+    const badResourceRes = await tokenEndpoint.handle(
+      new Request(`${asIssuer}/oauth/token`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: WAG_GRANT_TYPE_JWT_BEARER,
+          assertion: wagJwt,
+          resource: "https://other.example.com/mcp#frag",
+        }).toString(),
+      }),
+    );
+    expect(badResourceRes.status).toBe(400);
+    expect(await badResourceRes.json()).toMatchObject({
+      error: "invalid_target",
+    });
+  });
+
+  it("enforces RFC 6750 §3.1 WWW-Authenticate challenges for missing auth, invalid_token, and insufficient_scope", async () => {
+    const kp = keyPairs.ES256;
+    const verifier = createWagVerifier({
+      expectedIssuer: ISSUER,
+      expectedAudience: AUDIENCE,
+      jwks: { keys: [kp.publicJwk] },
+      nowSeconds: NOW,
+      realm: "mcp",
+      resourceMetadataUrl:
+        "https://mcp.example.com/.well-known/oauth-protected-resource",
+      requiredScopes: ["tools:read", "tools:write"],
+    });
+
+    // 1. Missing Authorization header -> 401 WITHOUT error=
+    const missing = await verifier.verifyRequest(new Request(AUDIENCE));
+    expect(missing.ok).toBe(false);
+    if (!missing.ok) {
+      expect(missing.status).toBe(401);
+      const wwwAuth = missing.response.headers.get("www-authenticate") ?? "";
+      expect(wwwAuth).toContain('realm="mcp"');
+      expect(wwwAuth).toContain("resource_metadata=");
+      expect(wwwAuth).not.toContain("error=");
+      expect(wwwAuth).not.toContain("error_description=");
+    }
+
+    // 2. Malformed Bearer -> 401 WITH error="invalid_token"
+    const malformed = await verifier.verifyRequest(
+      new Request(AUDIENCE, { headers: { authorization: "Basic abc" } }),
+    );
+    expect(malformed.ok).toBe(false);
+    if (!malformed.ok) {
+      expect(malformed.status).toBe(401);
+      const wwwAuth = malformed.response.headers.get("www-authenticate") ?? "";
+      expect(wwwAuth).toContain('error="invalid_token"');
+    }
+
+    // 3. Missing scope -> 403 WITH error="insufficient_scope" and scope=
+    const atKp = keyPairs.ES256;
+    const atJwt = await signAccessToken({
+      issuer: "https://as.example.com",
+      subject: "agt_1",
+      audience: AUDIENCE,
+      key: atKp.privateKey,
+      alg: atKp.alg,
+      kid: atKp.kid,
+      issuedAt: NOW,
+      scope: "tools:read",
+    });
+    const atVerifier = createAccessTokenVerifier({
+      expectedIssuer: "https://as.example.com",
+      expectedAudience: AUDIENCE,
+      jwks: { keys: [atKp.publicJwk] },
+      nowSeconds: NOW,
+      requiredScopes: ["tools:read", "tools:write"],
+    });
+    const insufficient = await atVerifier.verifyRequest(
+      new Request(AUDIENCE, {
+        headers: { authorization: `Bearer ${atJwt}` },
+      }),
+    );
+    expect(insufficient.ok).toBe(false);
+    if (!insufficient.ok) {
+      expect(insufficient.status).toBe(403);
+      const wwwAuth =
+        insufficient.response.headers.get("www-authenticate") ?? "";
+      expect(wwwAuth).toContain('error="insufficient_scope"');
+      expect(wwwAuth).toContain('scope="tools:read tools:write"');
+    }
+  });
+
+  it("supports RFC 8693 actorToken delegation composition and enforces WAG §8 metadata validation", async () => {
+    let capturedParams: URLSearchParams | undefined;
+    const mockFetch: typeof fetch = async (_url, init) => {
+      capturedParams = new URLSearchParams(String(init?.body ?? ""));
+      return jsonRes({
+        access_token: "delegated.wag.jwt",
+        issued_token_type: WAG_TOKEN_TYPE,
+        token_type: "N_A",
+      });
+    };
+
+    await exchangeTokenForWag({
+      tokenEndpoint: "https://idp.example.com/oauth/token",
+      subjectToken: "user_access_token_123",
+      actorToken: "agent.wag.jwt",
+      audience: AUDIENCE,
+      fetch: mockFetch,
+    });
+
+    expect(capturedParams).toBeDefined();
+    expect(capturedParams!.get("actor_token")).toBe("agent.wag.jwt");
+    expect(capturedParams!.get("actor_token_type")).toBe(WAG_TOKEN_TYPE);
+
+    expect(() =>
+      buildWagAsMetadata({
+        issuer: "https://as.example.com",
+        grantTypesSupported: ["client_credentials"],
+        authorizationGrantProfilesSupported: [WAG_GRANT_PROFILE],
+      }),
+    ).toThrow(WagVerificationError);
   });
 });

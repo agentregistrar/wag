@@ -318,11 +318,31 @@ export class JwksCache {
       allowInsecureLocalhost: this.#allowInsecureLocalhost,
     });
 
+    const forceRefresh = options.forceRefresh === true;
+    if (forceRefresh) {
+      const nowMs = this.#now();
+      const cached = this.#issuerJwksUris.get(normalizedIssuer);
+      if (cached && nowMs < cached.expiresAtMs) {
+        try {
+          return await this.getKeys(cached.jwksUri, { forceRefresh: true });
+        } catch (err) {
+          if (
+            !(
+              err instanceof WagVerificationError &&
+              err.code === "jwks_unavailable"
+            )
+          ) {
+            throw err;
+          }
+        }
+      }
+    }
+
     const jwksUri = await this.#resolveIssuerJwksUri(
       normalizedIssuer,
-      options.forceRefresh === true,
+      forceRefresh,
     );
-    return this.getKeys(jwksUri, { forceRefresh: options.forceRefresh });
+    return this.getKeys(jwksUri, { forceRefresh });
   }
 
   async #resolveIssuerJwksUri(
@@ -643,6 +663,16 @@ export function buildWagAsMetadata(
   const grantProfiles = options.authorizationGrantProfilesSupported
     ? [...options.authorizationGrantProfilesSupported]
     : [WAG_GRANT_PROFILE];
+
+  if (
+    grantProfiles.includes(WAG_GRANT_PROFILE) &&
+    !grantTypes.includes(WAG_GRANT_TYPE_JWT_BEARER)
+  ) {
+    throw new WagVerificationError(
+      "invalid_request",
+      'WAG §8 requires "urn:ietf:params:oauth:grant-type:jwt-bearer" in grant_types_supported when advertising "urn:ietf:params:oauth:grant-profile:wag"',
+    );
+  }
 
   return {
     ...(options.extra ?? {}),

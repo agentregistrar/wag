@@ -1,18 +1,19 @@
 /**
  * Core pure-WebCrypto verifiers for Workload Authorization Grants
- * (`verifyWagToken`) and Agent Registrar gateway access tokens
- * (`verifyGatewayAccessToken`).
+ * (`verifyWagToken`) and RFC 9068 JWT Access Tokens (`verifyAccessToken`).
  */
 
 import {
+  ACCESS_TOKEN_DEFAULT_CLOCK_SKEW_SECONDS,
+  ACCESS_TOKEN_DEFAULT_MAX_TTL_SECONDS,
   CLAUDE_TAG_DEFAULT_ACCEPTED_TYPS,
-  GW_ACCESS_TOKEN_DEFAULT_CLOCK_SKEW_SECONDS,
-  GW_ACCESS_TOKEN_DEFAULT_MAX_TTL_SECONDS,
-  GW_ACCESS_TOKEN_TYP,
+  KNOWN_SHARED_WAG_ISSUERS,
   MAX_JTI_LENGTH,
+  OAUTH_JWT_ACCESS_TOKEN_TYP,
   SUPPORTED_WAG_ALGS,
   WAG_DEFAULT_CLOCK_SKEW_SECONDS,
   WAG_DEFAULT_MAX_TTL_SECONDS,
+  WAG_MAX_NICKNAME_LENGTH,
   WAG_TYP,
 } from "./constants.js";
 import { JwksCache } from "./discovery.js";
@@ -25,23 +26,30 @@ import {
   verifyJwsSignature,
   type DecodedCompactJws,
 } from "./jws.js";
-import type { SafeUrlOptions } from "./ssrf.js";
+import {
+  assertValidIssuerIdentifier,
+  isRecord,
+  type SafeUrlOptions,
+} from "./ssrf.js";
 import type {
-  GatewayAccessTokenClaims,
+  AccessTokenClaims,
   JtiReplayStore,
   JwksInput,
   PublicJwk,
   SupportedWagAlg,
-  VerifiedGatewayAccessToken,
+  VerifiedAccessToken,
   VerifiedWagAssertion,
   WagAudience,
   WagClaims,
   WagIssuerProfile,
+  WagProviderRegistration,
 } from "./types.js";
 
 export interface VerifyWagTokenOptions extends SafeUrlOptions {
-  /** Expected `iss` claim (single issuer URL or allowlist of issuer URLs). */
-  expectedIssuer: string | readonly string[];
+  /** Expected `iss` claim (single issuer URL or allowlist of issuer URLs). Optional when `providers` is supplied. */
+  expectedIssuer?: string | readonly string[];
+  /** Multi-provider trusted Workload Identity Provider registrations (WAG §6.1 & §6.3). */
+  providers?: readonly WagProviderRegistration[];
   /** Allowed `aud` claim value(s); matches a single string or 1-element array. */
   expectedAudience: string | readonly string[];
   /** Static JWKS tried before any network fetch. */
@@ -58,7 +66,7 @@ export interface VerifyWagTokenOptions extends SafeUrlOptions {
   acceptedTyps?: readonly (string | null)[];
   /** Permitted asymmetric signing algorithms. Defaults to `SUPPORTED_WAG_ALGS`. */
   allowedAlgorithms?: readonly SupportedWagAlg[];
-  /** Maximum clock skew in seconds (`0..60`, default `60`). */
+  /** Maximum clock skew in seconds (`0..300`, default `60`). */
   clockSkewSeconds?: number;
   /** Maximum allowed assertion lifetime `exp - iat` in seconds (`1..900`, default `900`). */
   maxTtlSeconds?: number;
@@ -74,20 +82,22 @@ export interface VerifyWagTokenOptions extends SafeUrlOptions {
   subjectPrefix?: string | null;
   /** Optional required exact value for `aud_tenant`. */
   expectedAudTenant?: string | null;
+  /** Explicitly allow unscoped assertions from a known shared multi-tenant issuer. */
+  allowUnscopedSharedIssuer?: boolean;
   /** Optional scopes that MUST all be present in the token's `scope` claim. */
   requiredScopes?: readonly string[];
 }
 
-export interface VerifyGatewayAccessTokenOptions extends SafeUrlOptions {
-  /** Expected `iss` claim (e.g. `https://agentregistrar.dev`). */
-  expectedIssuer: string;
-  /** Mandatory expected `aud` (gateway `resource_uri`). */
+export interface VerifyAccessTokenOptions extends SafeUrlOptions {
+  /** Expected `iss` claim (single issuer URL or allowlist of issuer URLs). */
+  expectedIssuer: string | readonly string[];
+  /** Mandatory expected `aud` (protected resource URI). */
   expectedAudience: string | readonly string[];
-  /** Mandatory expected owning organization ID (`org_id`). */
-  expectedOrgId: string;
-  /** Static broker public JWKS. */
+  /** Expected JWS `typ` header; defaults to `"at+jwt"` (RFC 9068). Pass `null` to accept untyped tokens. */
+  expectedTyp?: string | null;
+  /** Static authorization server public JWKS. */
   jwks?: JwksInput | null;
-  /** Optional explicit broker JWKS URI. */
+  /** Optional explicit authorization server JWKS URI. */
   jwksUri?: string;
   /** Optional shared {@link JwksCache} instance. */
   jwksCache?: JwksCache;
@@ -95,9 +105,9 @@ export interface VerifyGatewayAccessTokenOptions extends SafeUrlOptions {
   fetch?: typeof fetch;
   /** Permitted asymmetric signing algorithms. Defaults to `SUPPORTED_WAG_ALGS`. */
   allowedAlgorithms?: readonly SupportedWagAlg[];
-  /** Maximum clock skew in seconds (`0..60`, default `30`). */
+  /** Maximum clock skew in seconds (`0..300`, default `30`). */
   clockSkewSeconds?: number;
-  /** Maximum allowed token lifetime `exp - iat` in seconds (`1..3600`, default `3600`). */
+  /** Maximum allowed token lifetime `exp - iat` in seconds (`1..86400`, default `3600`). */
   maxTtlSeconds?: number;
   /** Optional current unix timestamp (seconds) override. */
   nowSeconds?: number;
@@ -105,10 +115,47 @@ export interface VerifyGatewayAccessTokenOptions extends SafeUrlOptions {
   replayStore?: JtiReplayStore | null;
   /** Optional scopes that MUST all be present in the token. */
   requiredScopes?: readonly string[];
+  /** Optional caller-supplied policy hook run after cryptographic & standard claim checks. */
+  validateClaims?: (claims: AccessTokenClaims) => void | Promise<void>;
 }
 
 function stripTrailingSlashes(value: string): string {
   return value.trim().replace(/\/+$/, "");
+}
+
+function resolveFiniteIntOption(
+  value: number | undefined,
+  defaultValue: number,
+  min: number,
+  max: number,
+  name: string,
+): number {
+  if (value === undefined) return defaultValue;
+  if (
+    typeof value !== "number" ||
+    !Number.isFinite(value) ||
+    value < min ||
+    value > max
+  ) {
+    throw new WagVerificationError(
+      "invalid_request",
+      `Invalid ${name}: must be a finite number between ${min} and ${max}`,
+    );
+  }
+  return value;
+}
+
+function resolveNowSeconds(nowSeconds: number | undefined): number {
+  if (nowSeconds === undefined) {
+    return Math.floor(Date.now() / 1000);
+  }
+  if (typeof nowSeconds !== "number" || !Number.isFinite(nowSeconds)) {
+    throw new WagVerificationError(
+      "invalid_request",
+      "Invalid nowSeconds: must be a finite number",
+    );
+  }
+  return nowSeconds;
 }
 
 function parseAudienceClaim(rawAud: unknown): {
@@ -142,6 +189,7 @@ function matchesExpectedAudience(
   const allowedList = (
     Array.isArray(expectedAudience) ? expectedAudience : [expectedAudience]
   )
+    .filter((v): v is string => typeof v === "string")
     .map(stripTrailingSlashes)
     .filter((v) => v.length > 0);
   if (allowedList.length === 0) return false;
@@ -323,40 +371,130 @@ function validateNumericTimeClaims(
   return { iat, exp, ...(nbf !== undefined ? { nbf } : {}) };
 }
 
+function normalizeProviderRegistrations(
+  options: VerifyWagTokenOptions,
+): WagProviderRegistration[] {
+  if (options.providers !== undefined) {
+    if (!Array.isArray(options.providers) || options.providers.length === 0) {
+      throw new WagVerificationError(
+        "invalid_request",
+        "providers must be a non-empty array when specified",
+      );
+    }
+    for (const reg of options.providers) {
+      if (typeof reg.issuer !== "string" || reg.issuer.trim().length === 0) {
+        throw new WagVerificationError(
+          "invalid_request",
+          "Each provider registration must have a non-empty issuer string",
+        );
+      }
+    }
+    return [...options.providers];
+  }
+
+  const rawIssuers =
+    options.expectedIssuer === undefined
+      ? []
+      : Array.isArray(options.expectedIssuer)
+        ? options.expectedIssuer
+        : [options.expectedIssuer];
+
+  const issuerList = rawIssuers
+    .filter((v): v is string => typeof v === "string")
+    .map((v) => v.trim())
+    .filter((v) => v.length > 0);
+
+  if (issuerList.length === 0) {
+    throw new WagVerificationError(
+      "invalid_request",
+      "Either expectedIssuer or providers must be provided",
+    );
+  }
+
+  return issuerList.map((issuer) => ({
+    issuer,
+    ...(options.tenantClaimName != null
+      ? { tenantClaimName: options.tenantClaimName }
+      : {}),
+    ...(options.tenantClaimValue != null
+      ? { tenantClaimValue: options.tenantClaimValue }
+      : {}),
+    ...(options.subjectPrefix != null
+      ? { subjectPrefix: options.subjectPrefix }
+      : {}),
+    ...(options.expectedAudTenant != null
+      ? { expectedAudTenant: options.expectedAudTenant }
+      : {}),
+    ...(options.jwks !== undefined ? { jwks: options.jwks } : {}),
+    ...(options.jwksUri !== undefined ? { jwksUri: options.jwksUri } : {}),
+    ...(options.profile !== undefined ? { profile: options.profile } : {}),
+    ...(options.acceptedTyps !== undefined
+      ? { acceptedTyps: options.acceptedTyps }
+      : {}),
+    ...(options.allowedAlgorithms !== undefined
+      ? { allowedAlgorithms: options.allowedAlgorithms }
+      : {}),
+    ...(options.allowUnscopedSharedIssuer !== undefined
+      ? { allowUnscopedSharedIssuer: options.allowUnscopedSharedIssuer }
+      : {}),
+  }));
+}
+
+function validateJwtTypForProfile(
+  rawTyp: string | undefined,
+  profile: WagIssuerProfile,
+  acceptedTyps: readonly (string | null)[] | undefined,
+): void {
+  const normalizedTyp = normalizeJwtTyp(rawTyp);
+  if (profile === "wag") {
+    if (normalizedTyp !== WAG_TYP) {
+      throw new WagVerificationError(
+        "jwt_typ_invalid",
+        `Expected JWT typ "${WAG_TYP}", got "${String(rawTyp ?? null)}"`,
+      );
+    }
+    return;
+  }
+
+  const rawAccepted = acceptedTyps ?? CLAUDE_TAG_DEFAULT_ACCEPTED_TYPS;
+  const normalizedAccepted = rawAccepted.map((t) => normalizeJwtTyp(t));
+  if (!normalizedAccepted.includes(normalizedTyp)) {
+    throw new WagVerificationError(
+      "jwt_typ_invalid",
+      `JWT typ "${String(rawTyp ?? null)}" is not accepted for profile "${profile}"`,
+    );
+  }
+}
+
 /**
  * Verifies a Workload Authorization Grant (`oauth-wag+jwt` or `claude_tag`)
  * with full spec validation, multi-alg WebCrypto verification, RFC 7515 §4.1.9
- * `typ` normalization, tenant binding, and optional single-use `jti` replay
- * protection.
+ * `typ` normalization, multi-provider registration & tenant binding, shared-issuer
+ * fail-closed checks, and optional single-use `jti` replay protection.
  */
 export async function verifyWagToken(
   jwt: string,
   options: VerifyWagTokenOptions,
 ): Promise<VerifiedWagAssertion> {
+  const nowSec = resolveNowSeconds(options.nowSeconds);
+  const skewSec = resolveFiniteIntOption(
+    options.clockSkewSeconds,
+    WAG_DEFAULT_CLOCK_SKEW_SECONDS,
+    0,
+    300,
+    "clockSkewSeconds",
+  );
+  const maxTtlSec = resolveFiniteIntOption(
+    options.maxTtlSeconds,
+    WAG_DEFAULT_MAX_TTL_SECONDS,
+    1,
+    WAG_DEFAULT_MAX_TTL_SECONDS,
+    "maxTtlSeconds",
+  );
+
+  const registrations = normalizeProviderRegistrations(options);
   const allowedAlgorithms = options.allowedAlgorithms ?? SUPPORTED_WAG_ALGS;
   const decoded = decodeCompactJws(jwt, allowedAlgorithms);
-
-  // Validate `typ` per RFC 7515 §4.1.9 (case-insensitive, optional `application/` prefix)
-  const profile: WagIssuerProfile = options.profile ?? "wag";
-  const normalizedTyp = normalizeJwtTyp(decoded.header.typ);
-
-  if (profile === "wag") {
-    if (normalizedTyp !== WAG_TYP) {
-      throw new WagVerificationError(
-        "jwt_typ_invalid",
-        `Expected JWT typ "${WAG_TYP}", got "${String(decoded.header.typ ?? null)}"`,
-      );
-    }
-  } else {
-    const rawAccepted = options.acceptedTyps ?? CLAUDE_TAG_DEFAULT_ACCEPTED_TYPS;
-    const normalizedAccepted = rawAccepted.map((t) => normalizeJwtTyp(t));
-    if (!normalizedAccepted.includes(normalizedTyp)) {
-      throw new WagVerificationError(
-        "jwt_typ_invalid",
-        `JWT typ "${String(decoded.header.typ ?? null)}" is not accepted for profile "${profile}"`,
-      );
-    }
-  }
 
   // Validate `iss` BEFORE any network JWKS fetch so untrusted issuers never trigger outbound fetches.
   const rawIss = decoded.payload.iss;
@@ -366,31 +504,99 @@ export async function verifyWagToken(
       "WAG iss claim must be a non-empty string",
     );
   }
-  const normalizedTokenIss = stripTrailingSlashes(rawIss);
-  const expectedIssuers = (
-    Array.isArray(options.expectedIssuer)
-      ? options.expectedIssuer
-      : [options.expectedIssuer]
-  )
-    .map(stripTrailingSlashes)
-    .filter((v) => v.length > 0);
+  const validatedIss = assertValidIssuerIdentifier(rawIss, {
+    allowInsecureLocalhost: options.allowInsecureLocalhost,
+  });
 
-  if (!expectedIssuers.includes(normalizedTokenIss)) {
+  // Exact Simple String Comparison per WAG §6.1 & RFC 7523 §3
+  const issMatches = registrations.filter((reg) => reg.issuer === validatedIss);
+  if (issMatches.length === 0) {
     throw new WagVerificationError(
       "issuer_mismatch",
-      `WAG issuer "${rawIss}" is not in expectedIssuer`,
+      `WAG issuer "${validatedIss}" is not in trusted registrations`,
     );
   }
 
-  const { matchedKid } = await resolveKeyAndVerify(decoded, normalizedTokenIss, {
-    jwks: options.jwks,
-    jwksUri: options.jwksUri,
+  for (const reg of issMatches) {
+    const tName = reg.tenantClaimName?.trim() || null;
+    const tVal = reg.tenantClaimValue?.trim() || null;
+    if ((tName !== null && tVal === null) || (tName === null && tVal !== null)) {
+      throw new WagVerificationError(
+        "tenant_claim_mismatch",
+        "Both tenantClaimName and tenantClaimValue must be provided together",
+      );
+    }
+  }
+
+  const payload = decoded.payload;
+  const matchedRegs = issMatches.filter((reg) => {
+    const tName = reg.tenantClaimName?.trim() || null;
+    const tVal = reg.tenantClaimValue?.trim() || null;
+    if (tName === null) {
+      return true;
+    }
+    return typeof payload[tName] === "string" && payload[tName] === tVal;
+  });
+
+  if (matchedRegs.length === 0) {
+    throw new WagVerificationError(
+      "tenant_claim_mismatch",
+      `WAG assertion did not match any registration's tenant claim for issuer "${validatedIss}"`,
+    );
+  }
+
+  if (matchedRegs.length > 1) {
+    throw new WagVerificationError(
+      "ambiguous_provider_registration",
+      "WAG assertion matched multiple Workload Identity Provider registrations (WAG §6.1)",
+    );
+  }
+
+  const matchedReg = matchedRegs[0];
+  const regTenantName = matchedReg.tenantClaimName?.trim() || null;
+  const regTenantVal = matchedReg.tenantClaimValue?.trim() || null;
+  const regSubjectPrefix =
+    (matchedReg.subjectPrefix ?? options.subjectPrefix)?.trim() || null;
+  const regAudTenant =
+    (matchedReg.expectedAudTenant ?? options.expectedAudTenant)?.trim() || null;
+
+  // Fail closed for known shared multi-tenant issuers unless scoped by tenant claim or subjectPrefix
+  const canonicalIss = validatedIss.replace(/\/+$/, "");
+  if (
+    (KNOWN_SHARED_WAG_ISSUERS as readonly string[]).includes(canonicalIss) &&
+    !matchedReg.allowUnscopedSharedIssuer &&
+    regTenantName === null &&
+    regSubjectPrefix === null
+  ) {
+    throw new WagVerificationError(
+      "shared_issuer_unscoped",
+      `Shared Workload Identity Provider "${validatedIss}" requires tenantClaimName/tenantClaimValue or subjectPrefix isolation`,
+    );
+  }
+
+  if (
+    matchedReg.allowedAlgorithms &&
+    !matchedReg.allowedAlgorithms.includes(decoded.header.alg)
+  ) {
+    throw new WagVerificationError(
+      "jwt_alg_rejected",
+      `Algorithm "${decoded.header.alg}" is not permitted for registration "${matchedReg.issuer}"`,
+    );
+  }
+
+  validateJwtTypForProfile(
+    decoded.header.typ,
+    matchedReg.profile ?? options.profile ?? "wag",
+    matchedReg.acceptedTyps ?? options.acceptedTyps,
+  );
+
+  const { matchedKid } = await resolveKeyAndVerify(decoded, matchedReg.issuer, {
+    jwks: matchedReg.jwks,
+    jwksUri: matchedReg.jwksUri,
     jwksCache: options.jwksCache,
     fetch: options.fetch,
     allowInsecureLocalhost: options.allowInsecureLocalhost,
   });
-
-  const payload = decoded.payload;
 
   const sub = payload.sub;
   if (typeof sub !== "string" || sub.length === 0) {
@@ -420,16 +626,6 @@ export async function verifyWagToken(
     );
   }
 
-  const nowSec = options.nowSeconds ?? Math.floor(Date.now() / 1000);
-  const skewSec = Math.min(
-    Math.max(0, options.clockSkewSeconds ?? WAG_DEFAULT_CLOCK_SKEW_SECONDS),
-    WAG_DEFAULT_CLOCK_SKEW_SECONDS,
-  );
-  const maxTtlSec = Math.min(
-    Math.max(1, options.maxTtlSeconds ?? WAG_DEFAULT_MAX_TTL_SECONDS),
-    WAG_DEFAULT_MAX_TTL_SECONDS,
-  );
-
   const { iat, exp } = validateNumericTimeClaims(
     payload,
     nowSec,
@@ -444,36 +640,46 @@ export async function verifyWagToken(
       "WAG scope claim must be a string when present",
     );
   }
-
-  // Tenant isolation bindings
-  const tenantClaimName = options.tenantClaimName?.trim() || null;
-  const tenantClaimValue = options.tenantClaimValue?.trim() || null;
-  if (tenantClaimName !== null || tenantClaimValue !== null) {
-    if (tenantClaimName === null || tenantClaimValue === null) {
-      throw new WagVerificationError(
-        "tenant_claim_mismatch",
-        "Both tenantClaimName and tenantClaimValue must be provided together",
-      );
-    }
-    const rawTenantVal = payload[tenantClaimName];
-    if (typeof rawTenantVal !== "string" || rawTenantVal !== tenantClaimValue) {
-      throw new WagVerificationError(
-        "tenant_claim_mismatch",
-        `WAG claim "${tenantClaimName}" did not match expected tenant value`,
-      );
-    }
+  if (payload.nickname !== undefined && typeof payload.nickname !== "string") {
+    throw new WagVerificationError(
+      "claims_invalid",
+      "WAG nickname claim must be a string when present",
+    );
+  }
+  if (payload.tenant !== undefined && typeof payload.tenant !== "string") {
+    throw new WagVerificationError(
+      "claims_invalid",
+      "WAG tenant claim must be a string when present",
+    );
+  }
+  if (
+    payload.aud_tenant !== undefined &&
+    typeof payload.aud_tenant !== "string"
+  ) {
+    throw new WagVerificationError(
+      "claims_invalid",
+      "WAG aud_tenant claim must be a string when present",
+    );
+  }
+  if (
+    payload.roles !== undefined &&
+    (!Array.isArray(payload.roles) ||
+      !payload.roles.every((r) => typeof r === "string"))
+  ) {
+    throw new WagVerificationError(
+      "claims_invalid",
+      "WAG roles claim must be an array of strings when present",
+    );
   }
 
-  const subjectPrefix = options.subjectPrefix?.trim() || null;
-  if (subjectPrefix !== null && !sub.startsWith(subjectPrefix)) {
+  if (regSubjectPrefix !== null && !sub.startsWith(regSubjectPrefix)) {
     throw new WagVerificationError(
       "subject_prefix_mismatch",
       "WAG subject does not match required subjectPrefix",
     );
   }
 
-  const expectedAudTenant = options.expectedAudTenant?.trim() || null;
-  if (expectedAudTenant !== null && payload.aud_tenant !== expectedAudTenant) {
+  if (regAudTenant !== null && payload.aud_tenant !== regAudTenant) {
     throw new WagVerificationError(
       "aud_tenant_mismatch",
       "WAG aud_tenant claim is missing or does not match expectedAudTenant",
@@ -491,10 +697,29 @@ export async function verifyWagToken(
     }
   }
 
+  const registrationId =
+    matchedReg.id?.trim() ||
+    (regTenantName !== null
+      ? `${matchedReg.issuer}#${regTenantName}=${regTenantVal ?? ""}`
+      : matchedReg.issuer);
+  const principalKey = `${encodeURIComponent(registrationId)}:${encodeURIComponent(sub)}`;
+
+  let displayNickname: string | null = null;
+  if (typeof payload.nickname === "string") {
+    const cleaned = payload.nickname
+      .replace(/[\u0000-\u001f\u007f]/g, "")
+      .trim();
+    if (cleaned.length > 0) {
+      displayNickname = Array.from(cleaned)
+        .slice(0, WAG_MAX_NICKNAME_LENGTH)
+        .join("");
+    }
+  }
+
   // Single-use jti replay check AFTER cryptographic and claim verification
   if (options.replayStore) {
     const fresh = await options.replayStore.consume(
-      normalizedTokenIss,
+      registrationId,
       jti,
       (exp + skewSec) * 1000,
     );
@@ -509,7 +734,7 @@ export async function verifyWagToken(
   return {
     header: decoded.header,
     claims: payload as WagClaims,
-    issuer: normalizedTokenIss,
+    issuer: validatedIss,
     subject: sub,
     audience: actualAud,
     jti,
@@ -517,29 +742,52 @@ export async function verifyWagToken(
     matchedKid,
     issuedAt: iat,
     expiresAt: exp,
+    registrationId,
+    principalKey,
+    displayNickname,
   };
 }
 
 /**
- * Verifies an Agent Registrar gateway access token (`typ: "ar-gw-access+jwt"`)
- * offline against the broker's public JWKS.
- *
- * Strictly requires BOTH `expectedAudience` and `expectedOrgId`, and validates
- * `iat`, `exp`, `nbf`, and `maxTtlSeconds` to prevent audience-skipping or
- * overly long-lived token acceptance.
+ * Verifies a standard RFC 9068 JWT OAuth 2.0 Access Token (`typ: "at+jwt"`)
+ * against the issuing Authorization Server's public JWKS.
  */
-export async function verifyGatewayAccessToken(
+export async function verifyAccessToken(
   jwt: string,
-  options: VerifyGatewayAccessTokenOptions,
-): Promise<VerifiedGatewayAccessToken> {
-  // Runtime fail-closed checks for mandatory binding options
-  const expectedIssuer = stripTrailingSlashes(options.expectedIssuer ?? "");
-  if (expectedIssuer.length === 0) {
+  options: VerifyAccessTokenOptions,
+): Promise<VerifiedAccessToken> {
+  const nowSec = resolveNowSeconds(options.nowSeconds);
+  const skewSec = resolveFiniteIntOption(
+    options.clockSkewSeconds,
+    ACCESS_TOKEN_DEFAULT_CLOCK_SKEW_SECONDS,
+    0,
+    300,
+    "clockSkewSeconds",
+  );
+  const maxTtlSec = resolveFiniteIntOption(
+    options.maxTtlSeconds,
+    ACCESS_TOKEN_DEFAULT_MAX_TTL_SECONDS,
+    1,
+    86400,
+    "maxTtlSeconds",
+  );
+
+  const rawIssuers = Array.isArray(options.expectedIssuer)
+    ? options.expectedIssuer
+    : options.expectedIssuer !== undefined
+      ? [options.expectedIssuer]
+      : [];
+  const expectedIssuers = rawIssuers
+    .filter((v): v is string => typeof v === "string")
+    .map(stripTrailingSlashes)
+    .filter(Boolean);
+  if (expectedIssuers.length === 0) {
     throw new WagVerificationError(
       "invalid_request",
-      "expectedIssuer is required for verifyGatewayAccessToken",
+      "expectedIssuer is required for verifyAccessToken",
     );
   }
+
   const rawAud = options.expectedAudience;
   const expectedAudList = Array.isArray(rawAud)
     ? rawAud
@@ -552,36 +800,40 @@ export async function verifyGatewayAccessToken(
   if (expectedAudList.length === 0) {
     throw new WagVerificationError(
       "invalid_request",
-      "expectedAudience is mandatory for verifyGatewayAccessToken",
-    );
-  }
-  const expectedOrgId = (options.expectedOrgId ?? "").trim();
-  if (expectedOrgId.length === 0) {
-    throw new WagVerificationError(
-      "invalid_request",
-      "expectedOrgId is mandatory for verifyGatewayAccessToken",
+      "expectedAudience is mandatory for verifyAccessToken",
     );
   }
 
   const allowedAlgorithms = options.allowedAlgorithms ?? SUPPORTED_WAG_ALGS;
   const decoded = decodeCompactJws(jwt, allowedAlgorithms);
 
-  if (normalizeJwtTyp(decoded.header.typ) !== GW_ACCESS_TOKEN_TYP) {
+  const expectedTyp =
+    options.expectedTyp === undefined
+      ? OAUTH_JWT_ACCESS_TOKEN_TYP
+      : options.expectedTyp;
+  if (
+    normalizeJwtTyp(decoded.header.typ) !== normalizeJwtTyp(expectedTyp)
+  ) {
     throw new WagVerificationError(
       "jwt_typ_invalid",
-      `Expected JWT typ "${GW_ACCESS_TOKEN_TYP}", got "${String(decoded.header.typ ?? null)}"`,
+      `Expected JWT typ "${String(expectedTyp)}", got "${String(decoded.header.typ ?? null)}"`,
     );
   }
 
   const rawIss = decoded.payload.iss;
-  if (typeof rawIss !== "string" || stripTrailingSlashes(rawIss) !== expectedIssuer) {
+  if (
+    typeof rawIss !== "string" ||
+    rawIss.trim().length === 0 ||
+    !expectedIssuers.includes(stripTrailingSlashes(rawIss))
+  ) {
     throw new WagVerificationError(
       "issuer_mismatch",
-      `Gateway access token issuer "${String(rawIss)}" does not match expected issuer "${expectedIssuer}"`,
+      `Access token issuer "${String(rawIss)}" is not in expectedIssuer`,
     );
   }
+  const matchedIssuer = stripTrailingSlashes(rawIss);
 
-  const { matchedKid } = await resolveKeyAndVerify(decoded, expectedIssuer, {
+  const { matchedKid } = await resolveKeyAndVerify(decoded, matchedIssuer, {
     jwks: options.jwks,
     jwksUri: options.jwksUri,
     jwksCache: options.jwksCache,
@@ -595,7 +847,7 @@ export async function verifyGatewayAccessToken(
   if (typeof sub !== "string" || sub.length === 0) {
     throw new WagVerificationError(
       "claims_invalid",
-      "Gateway access token sub claim must be a non-empty string",
+      "Access token sub claim must be a non-empty string",
     );
   }
 
@@ -607,75 +859,61 @@ export async function verifyGatewayAccessToken(
   ) {
     throw new WagVerificationError(
       "claims_invalid",
-      `Gateway access token jti claim must be a non-empty string up to ${MAX_JTI_LENGTH} characters`,
+      `Access token jti claim must be a non-empty string up to ${MAX_JTI_LENGTH} characters`,
     );
   }
-
-  const orgId = payload.org_id;
-  if (typeof orgId !== "string" || orgId.length === 0) {
-    throw new WagVerificationError(
-      "claims_invalid",
-      "Gateway access token org_id claim must be a non-empty string",
-    );
-  }
-  if (orgId !== expectedOrgId) {
-    throw new WagVerificationError(
-      "org_mismatch",
-      "Gateway access token org_id does not match expectedOrgId",
-    );
-  }
-
-  const stewardSub = payload.steward_sub;
-  if (typeof stewardSub !== "string" || stewardSub.length === 0) {
-    throw new WagVerificationError(
-      "claims_invalid",
-      "Gateway access token steward_sub claim must be a non-empty string",
-    );
-  }
-
-  const teamId =
-    payload.team_id === undefined || payload.team_id === null
-      ? null
-      : typeof payload.team_id === "string" && payload.team_id.length > 0
-        ? payload.team_id
-        : (() => {
-            throw new WagVerificationError(
-              "claims_invalid",
-              "Gateway access token team_id must be a non-empty string or null",
-            );
-          })();
 
   const { normalized: actualAud } = parseAudienceClaim(payload.aud);
   if (!matchesExpectedAudience(actualAud, expectedAudList)) {
     throw new WagVerificationError(
       "audience_mismatch",
-      `Gateway access token audience "${actualAud}" is not permitted`,
+      `Access token audience "${actualAud}" is not permitted`,
     );
   }
-
-  const nowSec = options.nowSeconds ?? Math.floor(Date.now() / 1000);
-  const skewSec = Math.min(
-    Math.max(
-      0,
-      options.clockSkewSeconds ?? GW_ACCESS_TOKEN_DEFAULT_CLOCK_SKEW_SECONDS,
-    ),
-    WAG_DEFAULT_CLOCK_SKEW_SECONDS,
-  );
-  const maxTtlSec = Math.min(
-    Math.max(
-      1,
-      options.maxTtlSeconds ?? GW_ACCESS_TOKEN_DEFAULT_MAX_TTL_SECONDS,
-    ),
-    GW_ACCESS_TOKEN_DEFAULT_MAX_TTL_SECONDS,
-  );
 
   const { iat, exp } = validateNumericTimeClaims(
     payload,
     nowSec,
     skewSec,
     maxTtlSec,
-    "Gateway access token",
+    "Access token",
   );
+
+  if (payload.scope !== undefined && typeof payload.scope !== "string") {
+    throw new WagVerificationError(
+      "claims_invalid",
+      "Access token scope claim must be a string when present",
+    );
+  }
+  if (
+    payload.scopes !== undefined &&
+    (!Array.isArray(payload.scopes) ||
+      !payload.scopes.every((s) => typeof s === "string"))
+  ) {
+    throw new WagVerificationError(
+      "claims_invalid",
+      "Access token scopes claim must be an array of strings when present",
+    );
+  }
+  if (payload.client_id !== undefined && typeof payload.client_id !== "string") {
+    throw new WagVerificationError(
+      "claims_invalid",
+      "Access token client_id claim must be a string when present",
+    );
+  }
+  if (payload.act !== undefined) {
+    if (
+      !isRecord(payload.act) ||
+      typeof payload.act.sub !== "string" ||
+      payload.act.sub.length === 0 ||
+      (payload.act.iss !== undefined && typeof payload.act.iss !== "string")
+    ) {
+      throw new WagVerificationError(
+        "claims_invalid",
+        "Access token act claim must be an object with a non-empty sub string",
+      );
+    }
+  }
 
   const scopes = normalizeScopeList(
     Array.isArray(payload.scopes) ? payload.scopes : undefined,
@@ -686,35 +924,36 @@ export async function verifyGatewayAccessToken(
     const missing = options.requiredScopes.filter((s) => !scopes.includes(s));
     if (missing.length > 0) {
       throw new WagVerificationError(
-        "invalid_scope",
-        `Gateway access token is missing required scope(s): ${missing.join(", ")}`,
+        "insufficient_scope",
+        `Access token is missing required scope(s): ${missing.join(", ")}`,
       );
     }
   }
 
+  if (options.validateClaims) {
+    await options.validateClaims(payload as AccessTokenClaims);
+  }
+
   if (options.replayStore) {
     const fresh = await options.replayStore.consume(
-      expectedIssuer,
+      matchedIssuer,
       jti,
       (exp + skewSec) * 1000,
     );
     if (!fresh) {
       throw new WagVerificationError(
         "jti_replayed",
-        `Gateway access token jti "${jti}" has already been consumed`,
+        `Access token jti "${jti}" has already been consumed`,
       );
     }
   }
 
   return {
     header: decoded.header,
-    claims: payload as GatewayAccessTokenClaims,
-    issuer: expectedIssuer,
+    claims: payload as AccessTokenClaims,
+    issuer: matchedIssuer,
     subject: sub,
     audience: actualAud,
-    orgId,
-    teamId,
-    stewardSub,
     jti,
     scopes,
     matchedKid,

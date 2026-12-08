@@ -1,8 +1,8 @@
 {
   "name": "@agentregistrar/wag",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": false,
-  "description": "Zero-dependency, pure WebCrypto TypeScript toolkit for Workload Authorization Grant (WAG) verification, discovery, JWKS caching, replay protection, and OAuth token exchanges.",
+  "description": "Zero-dependency, pure-WebCrypto TypeScript SDK for OAuth Workload Authorization Grant (WAG): signing, verification, token endpoint handling, discovery, JWKS caching, replay protection, and token exchange.",
   "license": "Apache-2.0",
   "type": "module",
   "sideEffects": false,
@@ -12,7 +12,8 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
-    }
+    },
+    "./package.json": "./package.json"
   },
   "files": [
     "dist",
@@ -40,6 +41,7 @@
     "rfc8693",
     "rfc8414",
     "rfc9728",
+    "rfc9068",
     "webcrypto",
     "cloudflare-workers",
     "claude"

@@ -42,6 +42,9 @@ export class MemoryJtiReplayStore implements JtiReplayStore {
     jti: string,
     expiresAtMs: number,
   ): Promise<boolean> {
+    if (typeof expiresAtMs !== "number" || !Number.isFinite(expiresAtMs)) {
+      throw new RangeError("expiresAtMs must be a finite number");
+    }
     const nowMs = this.#now();
     const key = `${issuer}\0${jti}`;
     const existingExpiry = this.#entries.get(key);

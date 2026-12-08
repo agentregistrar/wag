@@ -32,8 +32,8 @@ export const OAUTH_ACCESS_TOKEN_TYPE =
 /** JWS `typ` media subtype for standard Workload Authorization Grants. */
 export const WAG_TYP = "oauth-wag+jwt" as const;
 
-/** JWS `typ` media subtype for Agent Registrar gateway access tokens. */
-export const GW_ACCESS_TOKEN_TYP = "ar-gw-access+jwt" as const;
+/** JWS `typ` media subtype for standard RFC 9068 JWT OAuth 2.0 access tokens. */
+export const OAUTH_JWT_ACCESS_TOKEN_TYP = "at+jwt" as const;
 
 /** Asymmetric JWS algorithms supported by this verifier (`none` and `HS*` are strictly forbidden). */
 export const SUPPORTED_WAG_ALGS = [
@@ -53,11 +53,17 @@ export const WAG_DEFAULT_MAX_TTL_SECONDS = 900;
 /** Default maximum allowed clock skew in seconds for WAG verification. */
 export const WAG_DEFAULT_CLOCK_SKEW_SECONDS = 60;
 
-/** Default maximum allowed gateway access token lifetime (`exp - iat`) in seconds (1 hour). */
-export const GW_ACCESS_TOKEN_DEFAULT_MAX_TTL_SECONDS = 3600;
+/** Default maximum allowed access token lifetime (`exp - iat`) in seconds (1 hour). */
+export const ACCESS_TOKEN_DEFAULT_MAX_TTL_SECONDS = 3600;
 
-/** Default maximum allowed clock skew in seconds for gateway access token verification. */
-export const GW_ACCESS_TOKEN_DEFAULT_CLOCK_SKEW_SECONDS = 30;
+/** Default maximum allowed clock skew in seconds for access token verification. */
+export const ACCESS_TOKEN_DEFAULT_CLOCK_SKEW_SECONDS = 30;
+
+/** Maximum allowed `nickname` length in Unicode code points (WAG). */
+export const WAG_MAX_NICKNAME_LENGTH = 64;
+
+/** Maximum allowed `POST /token` form body size in bytes (64 KiB). */
+export const DEFAULT_MAX_TOKEN_REQUEST_BYTES = 64 * 1024;
 
 /** Maximum allowed `jti` claim length in characters. */
 export const MAX_JTI_LENGTH = 512;

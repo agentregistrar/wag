@@ -88,9 +88,13 @@ export function normalizeJwtTyp(typ: string | null | undefined): string | null {
   if (typ === null || typ === undefined) return null;
   const trimmed = typ.trim().toLowerCase();
   if (trimmed.length === 0) return null;
-  return trimmed.startsWith("application/")
-    ? trimmed.slice("application/".length)
-    : trimmed;
+  if (trimmed.startsWith("application/")) {
+    const rest = trimmed.slice("application/".length);
+    if (rest.length > 0 && !rest.includes("/")) {
+      return rest;
+    }
+  }
+  return trimmed;
 }
 
 export interface DecodedCompactJws {
@@ -153,6 +157,13 @@ export function decodeCompactJws(
         `Forbidden JWT header parameter "${param}"`,
       );
     }
+  }
+
+  if (rawHeader.crit !== undefined) {
+    throw new WagVerificationError(
+      "jwt_header_forbidden",
+      'Unsupported critical JWT header parameter "crit"',
+    );
   }
 
   const alg = rawHeader.alg;
