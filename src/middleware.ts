@@ -215,7 +215,11 @@ export function createWagVerifier(config: WagVerifierConfig): WagVerifier {
 
   const replayStore: JtiReplayStore | null =
     config.replayStore === undefined
-      ? new MemoryJtiReplayStore()
+      ? new MemoryJtiReplayStore(
+          config.nowSeconds !== undefined
+            ? { now: () => config.nowSeconds! * 1000 }
+            : undefined,
+        )
       : config.replayStore;
 
   const baseConfig: WagVerifierConfig = {
