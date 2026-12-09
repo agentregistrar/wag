@@ -44,3 +44,29 @@ jobs:
 
       - name: Inspect package contents
         run: npm pack --dry-run
+
+  examples:
+    name: Verify examples (Node 22)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          package-manager-cache: false
+
+      - name: Install and build root package
+        run: pnpm install --frozen-lockfile && pnpm build
+
+      - name: Typecheck and verify mcp-typescript-sdk-wif example
+        working-directory: examples/mcp-typescript-sdk-wif
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm verify
