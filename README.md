@@ -334,6 +334,12 @@ const wag = createWagVerifier({
 - **Guard against Node.js DNS rebinding on untrusted URLs:** `@agentregistrar/wag` uses zero `node:*` imports so it runs identically across Edge/Workers/Node. Its built-in SSRF checks validate URL schemes, hostnames, and IP literals (including IPv4/IPv6/6to4/NAT64/octal forms) before calling `fetch`, and disable redirects. In Node.js, if you call `discoverProtectedResource` or `discoverWagIssuer` on **untrusted user-supplied URLs**, pair it with an allowlist or a DNS-pinning / egress-filtered custom `fetch` option to defend against DNS rebinding.
 - **Use a distributed `JtiReplayStore` in multi-instance production:** `MemoryJtiReplayStore` only protects a single process/isolate. Use Redis, Postgres, or Durable Objects for horizontal deployments.
 
+## Examples
+
+See [`examples/`](examples/README.md) for runnable end-to-end integrations:
+
+- [`examples/mcp-typescript-sdk-wif/`](examples/mcp-typescript-sdk-wif/README.md) — SEP-1933 `WorkloadIdentityProvider` (`@modelcontextprotocol/client`) paired with `@agentregistrar/wag` AS + RFC 9068 `at+jwt` MCP Resource Server.
+
 ## Development
 
 ```bash

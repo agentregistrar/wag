@@ -45,8 +45,8 @@ jobs:
       - name: Inspect package contents
         run: npm pack --dry-run
 
-  cloudflare-example:
-    name: Verify cloudflare-remote-mcp-wag example (Node 22)
+  examples:
+    name: Verify examples (Node 22)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -61,7 +61,17 @@ jobs:
           node-version: "22"
           package-manager-cache: false
 
-      - name: Typecheck, test, and bundle cloudflare-remote-mcp-wag
+      - name: Install and build root package
+        run: pnpm install --frozen-lockfile && pnpm build
+
+      - name: Typecheck and verify mcp-typescript-sdk-wif example
+        working-directory: examples/mcp-typescript-sdk-wif
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm verify
+
+      - name: Typecheck, test, and bundle cloudflare-remote-mcp-wag example
         working-directory: examples/cloudflare-remote-mcp-wag
         run: |
           pnpm install --frozen-lockfile

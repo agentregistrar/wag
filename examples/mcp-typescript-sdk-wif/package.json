@@ -1,0 +1,24 @@
+{
+  "name": "@agentregistrar/wag-example-mcp-typescript-sdk-wif",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "server": "tsx server.ts",
+    "client": "tsx client.ts",
+    "typecheck": "tsc --noEmit",
+    "verify": "tsx verify.ts"
+  },
+  "dependencies": {
+    "@agentregistrar/wag": "file:../..",
+    "@hono/node-server": "^1.14.0",
+    "@modelcontextprotocol/client": "https://pkg.pr.new/@modelcontextprotocol/client@2572",
+    "@modelcontextprotocol/server": "https://pkg.pr.new/@modelcontextprotocol/server@2572",
+    "hono": "^4.7.0",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.3"
+  }
+}
