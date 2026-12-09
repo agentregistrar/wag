@@ -70,3 +70,11 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm typecheck
           pnpm verify
+
+      - name: Typecheck, test, and bundle cloudflare-remote-mcp-wag example
+        working-directory: examples/cloudflare-remote-mcp-wag
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm test
+          pnpm exec wrangler deploy --dry-run
