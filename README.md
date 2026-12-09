@@ -336,9 +336,7 @@ const wag = createWagVerifier({
 
 ## Examples
 
-See [`examples/`](examples/README.md) for runnable end-to-end integrations:
-
-- [`examples/mcp-typescript-sdk-wif/`](examples/mcp-typescript-sdk-wif/README.md) — SEP-1933 `WorkloadIdentityProvider` (`@modelcontextprotocol/client`) paired with `@agentregistrar/wag` AS + RFC 9068 `at+jwt` MCP Resource Server.
+See [`examples/`](examples/README.md) for runnable end-to-end integrations.
 
 ## Development
 
