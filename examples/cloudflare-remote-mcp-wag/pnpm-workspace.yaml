@@ -1,0 +1,6 @@
+allowBuilds:
+  core-js-pure: false
+  esbuild: true
+  workerd: true
+minimumReleaseAgeExclude:
+  - '@agentregistrar/wag@0.2.0'
